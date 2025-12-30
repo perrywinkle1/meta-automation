@@ -1,0 +1,65 @@
+#!/bin/bash
+# distill-context - Distill full examples into minimal patterns
+# Usage: distill-context [--all | --file <source> --output <dest> --type <type>]
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+META_AUTOMATION_HOME="${META_AUTOMATION_HOME:-$HOME/meta-automation}"
+
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/../lib/logging.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/../lib/context-distiller.sh"
+
+usage() {
+    cat <<EOM
+Usage: distill-context [OPTIONS]
+
+Distill full example files into minimal pattern templates.
+
+Options:
+    --all                   Distill all examples in context/source/examples/
+    --file <source>         Source file to distill
+    --output <dest>         Output pattern file
+    --type <type>           Pattern type (model, endpoint, service, etc.)
+    --rules <source>        Distill a CLAUDE.md file into rules.md
+    --help                  Show this help
+
+Examples:
+    distill-context --all
+    distill-context --file examples/user.py --output patterns/model.md --type model
+    distill-context --rules CLAUDE.md
+EOM
+}
+
+main() {
+    case "$1" in
+        --all)
+            log_info "Distilling all examples..."
+            distill_all \
+                "$META_AUTOMATION_HOME/context/source/examples" \
+                "$META_AUTOMATION_HOME/context/distilled/patterns"
+            log_info "Done."
+            ;;
+        --file)
+            if [[ -z "$2" || -z "$4" || -z "$6" ]]; then
+                usage
+                exit 1
+            fi
+            distill_example "$2" "$4" "$6"
+            ;;
+        --rules)
+            if [[ -z "$2" ]]; then
+                usage
+                exit 1
+            fi
+            distill_rules "$2" "$META_AUTOMATION_HOME/context/distilled/rules.md"
+            ;;
+        --help|*)
+            usage
+            ;;
+    esac
+}
+
+main "$@"

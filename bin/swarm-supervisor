@@ -1,0 +1,40 @@
+#!/bin/bash
+
+set -e
+
+SESSION="$1"
+STALE_TIMEOUT="${2:-120}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/../lib/logging.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/../lib/swarm-state.sh"
+
+while true; do
+    check_stale_agents "$SESSION" "$STALE_TIMEOUT"
+
+    FAILED=$(swarm_redis --raw LPOP "swarm:${SESSION}:failures" || true)
+    if [[ -n "$FAILED" ]]; then
+        TASK=$(echo "$FAILED" | jq -r '.task')
+        ATTEMPT=$(echo "$FAILED" | jq -r '.attempt')
+
+        if [[ $ATTEMPT -lt 3 ]]; then
+            unclaim_task "$SESSION" "$TASK"
+            swarm_redis HSET "swarm:${SESSION}:tasks" "$TASK" \
+                "{\"status\":\"pending\",\"attempts\":$((ATTEMPT+1))}"
+            log_info "Reassigned failed task $TASK (attempt $((ATTEMPT+1)))"
+        else
+            log_error "Task $TASK failed permanently after 3 attempts"
+        fi
+    fi
+
+    PENDING=$(count_pending_tasks "$SESSION")
+    if [[ $PENDING -eq 0 ]]; then
+        log_info "All tasks complete, supervisor exiting"
+        swarm_redis SET "swarm:${SESSION}:complete" "true"
+        exit 0
+    fi
+
+    sleep 10
+done

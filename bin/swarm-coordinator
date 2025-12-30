@@ -1,0 +1,93 @@
+#!/bin/bash
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/../lib/logging.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/../lib/swarm-state.sh"
+
+TASKS_FILE="${1:-.claude-parallel-tasks.json}"
+
+if [[ ! -f "$TASKS_FILE" ]]; then
+    log_error "Tasks file not found: $TASKS_FILE"
+    exit 1
+fi
+
+if ! command -v redis-cli &> /dev/null; then
+    log_error "redis-cli not found. Install Redis to use swarm mode."
+    exit 1
+fi
+
+if ! command -v jq &> /dev/null; then
+    log_error "jq not found. Install jq to use swarm mode."
+    exit 1
+fi
+
+TASKS_TYPE=$(jq -r 'type' "$TASKS_FILE")
+if [[ "$TASKS_TYPE" == "object" ]]; then
+    SWARM_CONFIG=$(jq '.config.swarm // {}' "$TASKS_FILE")
+    LOG_DIR=$(jq -r '.config.log_dir // ".claude-parallel-logs"' "$TASKS_FILE")
+else
+    SWARM_CONFIG='{}'
+    LOG_DIR=".claude-parallel-logs"
+fi
+
+SWARM_ENABLED=$(echo "$SWARM_CONFIG" | jq -r '.enabled // true')
+if [[ "$SWARM_ENABLED" != "true" ]]; then
+    log_error "Swarm mode disabled in config. Set config.swarm.enabled = true"
+    exit 1
+fi
+
+CONFIG_REDIS_URL=$(echo "$SWARM_CONFIG" | jq -r '.redis_url // ""')
+SWARM_REDIS_URL="${SWARM_REDIS_URL:-$CONFIG_REDIS_URL}"
+SWARM_HEARTBEAT_INTERVAL=$(echo "$SWARM_CONFIG" | jq -r '.heartbeat_interval // 30')
+STALE_TIMEOUT=$(echo "$SWARM_CONFIG" | jq -r '.stale_timeout // 120')
+SWARM_PATTERN_SHARING=$(echo "$SWARM_CONFIG" | jq -r '.pattern_sharing // true')
+
+SESSION="swarm-$(date +%s)"
+log_info "Starting swarm session: $SESSION"
+
+export SWARM_REDIS_URL
+export LOG_DIR
+
+init_swarm_state "$SESSION" "$TASKS_FILE"
+
+"$SCRIPT_DIR/swarm-supervisor" "$SESSION" "$STALE_TIMEOUT" &
+SUPERVISOR_PID=$!
+log_info "Started supervisor (PID: $SUPERVISOR_PID)"
+
+cleanup() {
+    log_info "Shutting down swarm..."
+    kill "$SUPERVISOR_PID" 2>/dev/null || true
+    cleanup_swarm_state "$SESSION"
+}
+trap cleanup EXIT INT TERM
+
+CLAUDE_PARALLEL_BIN="${CLAUDE_PARALLEL_BIN:-$HOME/bin/claude-parallel}"
+if [[ ! -x "$CLAUDE_PARALLEL_BIN" ]]; then
+    log_error "claude-parallel not found at $CLAUDE_PARALLEL_BIN"
+    exit 1
+fi
+
+export SWARM_SESSION="$SESSION"
+export SWARM_ENABLED="1"
+export SWARM_HEARTBEAT_INTERVAL
+export SWARM_PATTERN_SHARING
+export SWARM_REDIS_URL
+export SWARM_WRAPPER="$SCRIPT_DIR/../agent-scripts/agent-wrapper.sh"
+export SWARM_ENTRY="1"
+
+"$CLAUDE_PARALLEL_BIN" "$TASKS_FILE"
+
+while true; do
+    if [[ $(swarm_redis GET "swarm:${SESSION}:complete" || true) == "true" ]]; then
+        break
+    fi
+    sleep 5
+done
+
+log_info "Swarm completed successfully"
+
+generate_swarm_report "$SESSION"

@@ -1,0 +1,50 @@
+{
+  "version": "2.1-swarm",
+  "config": {
+    "max_concurrent": 3,
+    "retry_attempts": 2,
+    "retry_delay_seconds": 30,
+    "timeout_minutes": 30,
+    "git_isolation": true,
+    "auto_merge": true,
+    "run_validation": true,
+    "log_dir": ".claude-parallel-logs",
+    "swarm": {
+      "enabled": true,
+      "state_backend": "redis",
+      "redis_url": "redis://localhost:6379",
+      "heartbeat_interval": 30,
+      "stale_timeout": 120,
+      "pattern_sharing": true,
+      "supervisor": true
+    }
+  },
+  "tasks": [
+    {
+      "name": "example-task",
+      "prompt": "Task instructions here",
+      "dir": "/absolute/path/to/project",
+      "depends_on": [],
+      "context_files": [],
+      "branch": "agent/example-task",
+      "priority": "high",
+      "timeout_minutes": 30,
+      "validation": {
+        "files_must_exist": ["src/example.py"],
+        "command": "python -c 'import example'"
+      },
+      "exports": ["src/*.py"],
+      "swarm": {
+        "can_parallelize": true,
+        "broadcast_patterns": ["style", "import", "naming"],
+        "listen_patterns": ["style", "import"]
+      }
+    }
+  ],
+  "post_run": {
+    "merge_branches": true,
+    "commands": ["ruff check .", "pytest"],
+    "generate_summary": true,
+    "notify": "echo 'Swarm complete!'"
+  }
+}

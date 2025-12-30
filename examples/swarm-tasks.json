@@ -1,0 +1,35 @@
+{
+  "version": "2.1-swarm",
+  "config": {
+    "max_concurrent": 3,
+    "swarm": {
+      "enabled": true,
+      "redis_url": "redis://localhost:6379",
+      "heartbeat_interval": 30,
+      "stale_timeout": 120,
+      "pattern_sharing": true
+    }
+  },
+  "tasks": [
+    {
+      "name": "ui-audit",
+      "prompt": "Audit the UI for consistency and list issues.",
+      "dir": "/absolute/path/to/project",
+      "context_files": [],
+      "swarm": {
+        "broadcast_patterns": ["style"],
+        "listen_patterns": ["style"]
+      }
+    },
+    {
+      "name": "ui-fixes",
+      "prompt": "Fix the top UI issues. Follow shared patterns.",
+      "dir": "/absolute/path/to/project",
+      "context_files": [],
+      "swarm": {
+        "broadcast_patterns": ["style", "naming"],
+        "listen_patterns": ["style", "naming"]
+      }
+    }
+  ]
+}

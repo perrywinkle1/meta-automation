@@ -1,0 +1,44 @@
+{
+  "version": "1.0",
+  "defaults": {
+    "always_include": ["distilled/rules.md"],
+    "token_budget": 1500
+  },
+  "task_patterns": {
+    "model": {
+      "patterns": ["model.md"],
+      "interfaces": ["phase-{phase}-models.pyi"],
+      "estimated_tokens": 550
+    },
+    "api": {
+      "patterns": ["endpoint.md", "service.md"],
+      "interfaces": ["phase-{deps}-models.pyi"],
+      "estimated_tokens": 650
+    },
+    "repository": {
+      "patterns": ["repository.md", "model.md"],
+      "interfaces": [],
+      "estimated_tokens": 550
+    },
+    "service": {
+      "patterns": ["service.md"],
+      "interfaces": ["phase-{deps}-models.pyi"],
+      "estimated_tokens": 550
+    },
+    "cli": {
+      "patterns": ["cli.md"],
+      "interfaces": ["phase-{deps}-models.pyi", "phase-{deps}-services.pyi"],
+      "estimated_tokens": 600
+    },
+    "test": {
+      "patterns": ["test.md"],
+      "interfaces": [],
+      "estimated_tokens": 550
+    }
+  },
+  "fallback": {
+    "patterns": [],
+    "interfaces": [],
+    "estimated_tokens": 350
+  }
+}
