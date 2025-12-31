@@ -380,6 +380,21 @@ if [[ "$AUTONOMY_MODE" != "strict" ]]; then
 
 4. **Never give up**: Exhaust all options before reporting failure.
    Try at least 3 different approaches before declaring a task impossible.
+
+## AI/ML Tools Available (MCP)
+
+You have powerful AI tools via MCP - USE THEM:
+
+| Task | Tool |
+|------|------|
+| Analyze image/frame | mcp__gemini__gemini_vision |
+| Detect objects | mcp__huggingface__object_detection |
+| Transcribe audio | mcp__openai__transcribe_audio (Whisper) |
+| Generate video | mcp__veo__veo_generate_video |
+| Generate image | mcp__gemini__gemini_generate_image |
+| Run any model | mcp__huggingface__run_inference |
+
+For video work: \`brew install ffmpeg yt-dlp\` then extract frames/audio.
 "
 fi
 
@@ -491,6 +506,26 @@ if [[ "${SWARM_FEATURE_SEMANTIC_MEMORY:-0}" == "1" ]] && type get_relevant_patte
 
 $SEMANTIC_PATTERNS
 "
+    fi
+fi
+
+# Self-improvement context retrieval
+WRAPPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${SWARM_FEATURE_SELF_IMPROVEMENT:-1}" == "1" && "${SWARM_FEATURE_MEMORY_RETRIEVAL:-1}" == "1" ]]; then
+    if [[ -f "$WRAPPER_DIR/../lib/memory-retriever.sh" ]]; then
+        source "$WRAPPER_DIR/../lib/memory-retriever.sh"
+        RETRIEVED_CONTEXT=$(retrieve_context "$ORIGINAL_PROMPT" "$TASK_TYPE" 5 2>/dev/null || true)
+        if [[ -n "$RETRIEVED_CONTEXT" && "$RETRIEVED_CONTEXT" != "" ]]; then
+            ENHANCED_PROMPT+="
+
+---
+## Learned Context (from previous tasks)
+
+$RETRIEVED_CONTEXT
+
+Use these learnings to inform your approach.
+"
+        fi
     fi
 fi
 

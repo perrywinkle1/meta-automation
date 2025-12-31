@@ -80,6 +80,41 @@ def step_analyze_complexity(job: JarvisJob) -> Dict[str, Any]:
 
 
 @DBOS.step()
+def step_retrieve_context(job: JarvisJob) -> Dict[str, Any]:
+    """Pre-task retrieval step - gets relevant memories."""
+    meta_home = os.environ.get("META_AUTOMATION_HOME", os.path.expanduser("~/meta-automation"))
+    retriever_script = os.path.join(meta_home, "lib", "memory-retriever.sh")
+
+    # Check if self-improvement features are enabled
+    if os.environ.get("SWARM_FEATURE_SELF_IMPROVEMENT", "1") != "1":
+        return {"retrieved_context": "", "skipped": True, "reason": "self-improvement disabled"}
+
+    if os.environ.get("SWARM_FEATURE_MEMORY_RETRIEVAL", "1") != "1":
+        return {"retrieved_context": "", "skipped": True, "reason": "memory retrieval disabled"}
+
+    if not os.path.isfile(retriever_script):
+        return {"retrieved_context": "", "skipped": True, "reason": "memory-retriever.sh not found"}
+
+    try:
+        task_type = job.metadata.get("task_type", "general") if job.metadata else "general"
+        result = subprocess.run(
+            ["bash", "-c", f"source {retriever_script} && retrieve_context '{job.command}' '{task_type}'"],
+            capture_output=True,
+            text=True,
+            cwd=meta_home,
+            timeout=30
+        )
+        return {
+            "retrieved_context": result.stdout.strip() if result.returncode == 0 else "",
+            "retrieval_error": result.stderr if result.returncode != 0 else None
+        }
+    except subprocess.TimeoutExpired:
+        return {"retrieved_context": "", "skipped": True, "reason": "retrieval timeout"}
+    except Exception as e:
+        return {"retrieved_context": "", "skipped": True, "reason": str(e)}
+
+
+@DBOS.step()
 def step_generate_prompt(job: JarvisJob, env_info: Dict[str, Any]) -> str:
     """Generate the enhanced prompt file for the agent."""
     prompt_content = f"""# Jarvis Task
@@ -268,6 +303,44 @@ def step_run_quality_gates(
 
 
 @DBOS.step()
+def step_reflect_on_outcome(job: JarvisJob, execution_result: Dict[str, Any]) -> Dict[str, Any]:
+    """Post-task reflection step - stores learnings."""
+    meta_home = os.environ.get("META_AUTOMATION_HOME", os.path.expanduser("~/meta-automation"))
+    reflector_script = os.path.join(meta_home, "lib", "reflector.sh")
+
+    # Check if self-improvement features are enabled
+    if os.environ.get("SWARM_FEATURE_SELF_IMPROVEMENT", "1") != "1":
+        return {"reflection_output": "", "skipped": True, "reason": "self-improvement disabled"}
+
+    if os.environ.get("SWARM_FEATURE_REFLECTION", "1") != "1":
+        return {"reflection_output": "", "skipped": True, "reason": "reflection disabled"}
+
+    if not os.path.isfile(reflector_script):
+        return {"reflection_output": "", "skipped": True, "reason": "reflector.sh not found"}
+
+    try:
+        # Serialize job data, escaping single quotes for bash
+        task_json_escaped = json.dumps(job.model_dump()).replace("'", "'\"'\"'")
+        status = execution_result.get("status", "unknown")
+
+        result = subprocess.run(
+            ["bash", "-c", f"source {reflector_script} && reflect_on_task '{job.working_dir}' '{task_json_escaped}' '{status}'"],
+            capture_output=True,
+            text=True,
+            cwd=meta_home,
+            timeout=60
+        )
+        return {
+            "reflection_output": result.stdout.strip(),
+            "reflection_error": result.stderr if result.returncode != 0 else None
+        }
+    except subprocess.TimeoutExpired:
+        return {"reflection_output": "", "skipped": True, "reason": "reflection timeout"}
+    except Exception as e:
+        return {"reflection_output": "", "skipped": True, "reason": str(e)}
+
+
+@DBOS.step()
 def step_store_result(
     job: JarvisJob,
     execution_result: Dict[str, Any],
@@ -319,10 +392,12 @@ def jarvis_workflow(job_dict: Dict[str, Any]) -> Dict[str, Any]:
     Workflow steps:
     1. Validate environment (auth, paths)
     2. Analyze complexity (for planning)
-    3. Generate prompt
-    4. Execute jarvis
-    5. Run quality gates
-    6. Store result
+    3. Retrieve context (self-improvement - pre-task)
+    4. Generate prompt
+    5. Execute jarvis
+    6. Run quality gates
+    7. Reflect on outcome (self-improvement - post-task)
+    8. Store result
     """
     job = JarvisJob(**job_dict)
 
@@ -332,16 +407,22 @@ def jarvis_workflow(job_dict: Dict[str, Any]) -> Dict[str, Any]:
     # Step 2: Analyze complexity
     complexity_info = step_analyze_complexity(job)
 
-    # Step 3: Generate prompt
+    # Step 3: Retrieve context from memory (self-improvement)
+    context_info = step_retrieve_context(job)
+
+    # Step 4: Generate prompt
     prompt_file = step_generate_prompt(job, env_info)
 
-    # Step 4: Execute jarvis (the main work)
+    # Step 5: Execute jarvis (the main work)
     execution_result = step_execute_jarvis(job, env_info, prompt_file)
 
-    # Step 5: Run quality gates
+    # Step 6: Run quality gates
     validation_result = step_run_quality_gates(job, execution_result)
 
-    # Step 6: Store result
+    # Step 7: Reflect on outcome (self-improvement)
+    reflection_info = step_reflect_on_outcome(job, execution_result)
+
+    # Step 8: Store result
     result = step_store_result(job, execution_result, validation_result)
 
     return result.model_dump()

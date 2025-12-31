@@ -590,6 +590,25 @@ if [[ "${SWARM_FEATURE_QUALITY_GATES:-1}" == "1" && "$EXIT_CODE" -eq 0 ]]; then
     fi
 fi
 
+# Self-improvement reflection
+if [[ "${SWARM_FEATURE_SELF_IMPROVEMENT:-1}" == "1" && "${SWARM_FEATURE_REFLECTION:-1}" == "1" ]]; then
+    if [[ -f "$HARNESS_DIR/../lib/reflector.sh" ]]; then
+        source "$HARNESS_DIR/../lib/reflector.sh"
+        if type reflect_on_task &>/dev/null; then
+            echo "Running post-task reflection..." >&2
+            # Build task JSON for reflection
+            TASK_JSON=$(jq -n \
+                --arg task "$TASK" \
+                --arg dir "$TASK_DIR" \
+                --argjson exit_code "$EXIT_CODE" \
+                --argjson duration "$DURATION" \
+                --arg status "$STATUS" \
+                '{task: $task, working_dir: $dir, exit_code: $exit_code, duration_seconds: $duration, status: $status}')
+            reflect_on_task "$TASK_DIR" "$TASK_JSON" "$STATUS" 2>/dev/null || true
+        fi
+    fi
+fi
+
 # Build result.json with optional timeout info and validation results
 # Start with base JSON and add optional fields
 RESULT_BASE=$(jq -n \

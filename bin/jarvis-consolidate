@@ -1,0 +1,187 @@
+#!/bin/bash
+#
+# jarvis-consolidate - Run memory consolidation for Jarvis
+#
+# Consolidates episodic memory into semantic patterns and optionally
+# evolves procedures based on performance data.
+#
+# Usage:
+#   jarvis-consolidate [OPTIONS]
+#   jarvis-consolidate --evolve <task-type>
+#
+# Options:
+#   -s, --session <session>    Filter by session ID (default: all)
+#   -t, --threshold <n>        Min episodes for consolidation (default: 10)
+#   -e, --evolve <task-type>   Evolve procedure for task type
+#   --stats                    Show consolidation statistics
+#   --init                     Initialize memory collections
+#   -v, --verbose              Enable verbose output
+#   -h, --help                 Show this help message
+#
+# Environment:
+#   SWARM_FEATURE_CONSOLIDATION      Enable consolidation (default: 1)
+#   SWARM_FEATURE_PROCEDURE_EVOLUTION Enable procedure evolution (default: 0)
+#   JARVIS_CONSOLIDATION_THRESHOLD   Min episodes threshold (default: 10)
+#
+# Examples:
+#   jarvis-consolidate                    # Run consolidation with defaults
+#   jarvis-consolidate -t 5               # Consolidate with threshold of 5
+#   jarvis-consolidate --evolve code_gen  # Evolve procedure for code_gen
+#   jarvis-consolidate --stats            # Show memory statistics
+#
+
+set -euo pipefail
+
+# Get script directory
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB_DIR="$SCRIPT_DIR/../lib"
+
+# Source libraries
+source "$LIB_DIR/swarm-features.sh"
+source "$LIB_DIR/consolidator.sh"
+source "$LIB_DIR/procedure-evolver.sh"
+source "$LIB_DIR/logging.sh" 2>/dev/null || true
+
+# Defaults
+SESSION="all"
+THRESHOLD="${JARVIS_CONSOLIDATION_THRESHOLD:-10}"
+EVOLVE_TASK=""
+SHOW_STATS=false
+DO_INIT=false
+VERBOSE=false
+
+# Print usage
+usage() {
+    cat << 'EOF'
+jarvis-consolidate - Run memory consolidation for Jarvis
+
+Usage:
+  jarvis-consolidate [OPTIONS]
+  jarvis-consolidate --evolve <task-type>
+
+Options:
+  -s, --session <session>    Filter by session ID (default: all)
+  -t, --threshold <n>        Min episodes for consolidation (default: 10)
+  -e, --evolve <task-type>   Evolve procedure for task type
+  --stats                    Show consolidation statistics
+  --init                     Initialize memory collections
+  -v, --verbose              Enable verbose output
+  -h, --help                 Show this help message
+
+Environment:
+  SWARM_FEATURE_CONSOLIDATION       Enable consolidation (default: 1)
+  SWARM_FEATURE_PROCEDURE_EVOLUTION Enable procedure evolution (default: 0)
+  JARVIS_CONSOLIDATION_THRESHOLD    Min episodes threshold (default: 10)
+
+Examples:
+  jarvis-consolidate                    # Run consolidation with defaults
+  jarvis-consolidate -t 5               # Consolidate with threshold of 5
+  jarvis-consolidate --evolve code_gen  # Evolve procedure for code_gen
+  jarvis-consolidate --stats            # Show memory statistics
+EOF
+}
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -s|--session)
+            SESSION="$2"
+            shift 2
+            ;;
+        -t|--threshold)
+            THRESHOLD="$2"
+            shift 2
+            ;;
+        -e|--evolve)
+            EVOLVE_TASK="$2"
+            shift 2
+            ;;
+        --stats)
+            SHOW_STATS=true
+            shift
+            ;;
+        --init)
+            DO_INIT=true
+            shift
+            ;;
+        -v|--verbose)
+            VERBOSE=true
+            export MCP_DEBUG=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+# Verbose logging
+log() {
+    if [[ "$VERBOSE" == "true" ]]; then
+        echo "[jarvis-consolidate] $*" >&2
+    fi
+}
+
+# Initialize collections if requested
+if [[ "$DO_INIT" == "true" ]]; then
+    log "Initializing memory collections..."
+    init_consolidation_collections
+    init_procedures_collection
+    echo "Memory collections initialized"
+    exit 0
+fi
+
+# Show statistics if requested
+if [[ "$SHOW_STATS" == "true" ]]; then
+    echo "=== Consolidation Statistics ==="
+    echo ""
+    echo "Consolidation:"
+    get_consolidation_stats | jq '.'
+    echo ""
+    echo "Procedures:"
+    get_procedure_stats | jq '.'
+    exit 0
+fi
+
+# Evolve procedure if requested
+if [[ -n "$EVOLVE_TASK" ]]; then
+    log "Evolving procedure for: $EVOLVE_TASK"
+
+    # Check feature flag
+    if [[ "${SWARM_FEATURE_PROCEDURE_EVOLUTION:-0}" != "1" ]]; then
+        echo "Procedure evolution is disabled (SWARM_FEATURE_PROCEDURE_EVOLUTION=0)"
+        echo "Set SWARM_FEATURE_PROCEDURE_EVOLUTION=1 to enable"
+        exit 1
+    fi
+
+    if evolve_procedures "$EVOLVE_TASK"; then
+        echo "Procedure evolution completed for: $EVOLVE_TASK"
+    else
+        echo "Procedure evolution failed for: $EVOLVE_TASK" >&2
+        exit 1
+    fi
+    exit 0
+fi
+
+# Run consolidation
+log "Running memory consolidation (session: $SESSION, threshold: $THRESHOLD)"
+
+# Check feature flag
+if [[ "${SWARM_FEATURE_CONSOLIDATION:-1}" != "1" ]]; then
+    echo "Consolidation is disabled (SWARM_FEATURE_CONSOLIDATION=0)"
+    echo "Set SWARM_FEATURE_CONSOLIDATION=1 to enable"
+    exit 1
+fi
+
+if consolidate_memories "$SESSION" "$THRESHOLD"; then
+    echo "Memory consolidation completed"
+else
+    echo "Memory consolidation failed" >&2
+    exit 1
+fi
