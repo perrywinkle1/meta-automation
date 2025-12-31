@@ -17,11 +17,38 @@
       }
     }
   },
+  "reason": "UI audit and fixes requested by orchestrator",
+  "priority": "normal",
+  "budget": {
+    "max_tokens": 18000,
+    "max_minutes": 20,
+    "max_tasks": 2
+  },
+  "capabilities": {
+    "browser": true,
+    "git": false,
+    "mcp": true
+  },
+  "tools": {
+    "allowlist": [
+      "browser-use"
+    ]
+  },
+  "reproducibility": {
+    "capture_env": [
+      "OPENAI_API_KEY"
+    ]
+  },
   "tasks": [
     {
       "name": "ui-audit",
       "prompt": "Audit the UI for consistency and list issues.",
       "dir": "/absolute/path/to/project",
+      "budget": {
+        "max_tokens": 8000,
+        "max_minutes": 10,
+        "max_tasks": 1
+      },
       "context_files": [],
       "swarm": {
         "broadcast_patterns": [
@@ -43,6 +70,11 @@
       "name": "ui-fixes",
       "prompt": "Fix the top UI issues. Follow shared patterns.",
       "dir": "/absolute/path/to/project",
+      "budget": {
+        "max_tokens": 10000,
+        "max_minutes": 10,
+        "max_tasks": 1
+      },
       "context_files": [],
       "swarm": {
         "broadcast_patterns": [

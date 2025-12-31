@@ -114,6 +114,41 @@ feature_raw() {
     echo ""
 }
 
+capability_value() {
+    local capability="$1"
+    local task_value=""
+    local global_value=""
+
+    if [[ -n "$TASK_CAPABILITIES_JSON" ]]; then
+        if echo "$TASK_CAPABILITIES_JSON" | jq -e --arg key "$capability" 'has($key)' >/dev/null 2>&1; then
+            task_value=$(echo "$TASK_CAPABILITIES_JSON" | jq -r --arg key "$capability" '.[$key]' 2>/dev/null)
+            echo "$task_value"
+            return 0
+        fi
+    fi
+
+    if [[ -n "$GLOBAL_CAPABILITIES_JSON" ]]; then
+        if echo "$GLOBAL_CAPABILITIES_JSON" | jq -e --arg key "$capability" 'has($key)' >/dev/null 2>&1; then
+            global_value=$(echo "$GLOBAL_CAPABILITIES_JSON" | jq -r --arg key "$capability" '.[$key]' 2>/dev/null)
+            echo "$global_value"
+            return 0
+        fi
+    fi
+
+    echo ""
+}
+
+capability_allowed() {
+    local capability="$1"
+    local value
+    value=$(capability_value "$capability")
+    if [[ -z "$value" ]]; then
+        echo "false"
+        return 0
+    fi
+    echo "$value"
+}
+
 SWARM_FEATURE_DEPS=$(feature_enabled "deps_scheduler" "false")
 SWARM_FEATURE_DATA_STORE=$(feature_enabled "data_store" "false")
 SWARM_FEATURE_DYNAMIC_SPAWN=$(feature_enabled "dynamic_spawn" "false")
@@ -121,18 +156,21 @@ SWARM_FEATURE_BROWSER_MCP=$(feature_enabled "browser_mcp" "false")
 SWARM_FEATURE_ORCHESTRATOR=$(feature_enabled "orchestrator" "false")
 SWARM_FEATURE_GIT_SYNC=$(feature_enabled "git_sync" "false")
 
-if [[ "$SWARM_FEATURE_BROWSER_MCP" != "true" ]]; then
-    BROWSER_MCP_EXPLICIT=$(feature_is_set "browser_mcp")
-    if [[ "$BROWSER_MCP_EXPLICIT" != "true" && "$SWARM_TASK_NAME" =~ [Rr]esearch ]]; then
-        SWARM_FEATURE_BROWSER_MCP="true"
-    fi
-fi
-
 TASK_TYPE=""
 DEPENDS_ON=""
 DATA_OUTPUT_FILE=""
 SPAWN_FILE=""
 ITERATE_FILE=""
+MEMORY_FILE=""
+TASK_CAPABILITIES_JSON=""
+GLOBAL_CAPABILITIES_JSON=""
+TASK_TOOLS_ALLOWLIST_JSON=""
+GLOBAL_TOOLS_ALLOWLIST_JSON=""
+TASK_CAPTURE_ENV_JSON=""
+GLOBAL_CAPTURE_ENV_JSON=""
+TASK_REASON=""
+TASK_PRIORITY=""
+TASK_BUDGET_JSON=""
 if [[ -n "$SWARM_TASKS_FILE" && -f "$SWARM_TASKS_FILE" ]]; then
     TASKS_TYPE=$(jq -r 'type' "$SWARM_TASKS_FILE" 2>/dev/null)
     if [[ "$TASKS_TYPE" == "object" ]]; then
@@ -141,6 +179,25 @@ if [[ -n "$SWARM_TASKS_FILE" && -f "$SWARM_TASKS_FILE" ]]; then
         DATA_OUTPUT_FILE=$(jq -r ".tasks[] | select(.name == \"$SWARM_TASK_NAME\") | .features.data_output_file // empty" "$SWARM_TASKS_FILE")
         SPAWN_FILE=$(jq -r ".tasks[] | select(.name == \"$SWARM_TASK_NAME\") | .features.spawn_file // empty" "$SWARM_TASKS_FILE")
         ITERATE_FILE=$(jq -r ".tasks[] | select(.name == \"$SWARM_TASK_NAME\") | .features.iterate_file // empty" "$SWARM_TASKS_FILE")
+        MEMORY_FILE=$(jq -r ".tasks[] | select(.name == \"$SWARM_TASK_NAME\") | .features.memory_file // empty" "$SWARM_TASKS_FILE")
+        TASK_CAPABILITIES_JSON=$(jq -c ".tasks[] | select(.name == \"$SWARM_TASK_NAME\") | .capabilities // empty" "$SWARM_TASKS_FILE")
+        GLOBAL_CAPABILITIES_JSON=$(jq -c ".capabilities // empty" "$SWARM_TASKS_FILE")
+        TASK_TOOLS_ALLOWLIST_JSON=$(jq -c ".tasks[] | select(.name == \"$SWARM_TASK_NAME\") | .tools.allowlist // empty" "$SWARM_TASKS_FILE")
+        GLOBAL_TOOLS_ALLOWLIST_JSON=$(jq -c ".tools.allowlist // empty" "$SWARM_TASKS_FILE")
+        TASK_CAPTURE_ENV_JSON=$(jq -c ".tasks[] | select(.name == \"$SWARM_TASK_NAME\") | .reproducibility.capture_env // empty" "$SWARM_TASKS_FILE")
+        GLOBAL_CAPTURE_ENV_JSON=$(jq -c ".reproducibility.capture_env // empty" "$SWARM_TASKS_FILE")
+        TASK_REASON=$(jq -r ".tasks[] | select(.name == \"$SWARM_TASK_NAME\") | .reason // empty" "$SWARM_TASKS_FILE")
+        TASK_PRIORITY=$(jq -r ".tasks[] | select(.name == \"$SWARM_TASK_NAME\") | .priority // empty" "$SWARM_TASKS_FILE")
+        TASK_BUDGET_JSON=$(jq -c ".tasks[] | select(.name == \"$SWARM_TASK_NAME\") | .budget // empty" "$SWARM_TASKS_FILE")
+        if [[ -z "$TASK_REASON" || "$TASK_REASON" == "null" ]]; then
+            TASK_REASON=$(jq -r '.reason // empty' "$SWARM_TASKS_FILE")
+        fi
+        if [[ -z "$TASK_PRIORITY" || "$TASK_PRIORITY" == "null" ]]; then
+            TASK_PRIORITY=$(jq -r '.priority // empty' "$SWARM_TASKS_FILE")
+        fi
+        if [[ -z "$TASK_BUDGET_JSON" || "$TASK_BUDGET_JSON" == "null" ]]; then
+            TASK_BUDGET_JSON=$(jq -c '.budget // empty' "$SWARM_TASKS_FILE")
+        fi
     fi
 fi
 
@@ -158,6 +215,54 @@ if [[ -z "$SPAWN_FILE" ]]; then
 fi
 if [[ -z "$ITERATE_FILE" ]]; then
     ITERATE_FILE="$OUTPUT_DIR/.swarm-iterate.json"
+fi
+if [[ -z "$MEMORY_FILE" ]]; then
+    MEMORY_FILE="$OUTPUT_DIR/.swarm-memory.json"
+fi
+
+if [[ -z "$TASK_CAPABILITIES_JSON" || "$TASK_CAPABILITIES_JSON" == "null" ]]; then
+    TASK_CAPABILITIES_JSON="{}"
+fi
+if [[ -z "$GLOBAL_CAPABILITIES_JSON" || "$GLOBAL_CAPABILITIES_JSON" == "null" ]]; then
+    GLOBAL_CAPABILITIES_JSON="{}"
+fi
+RESOLVED_CAPABILITIES_JSON=$(jq -c -n --argjson global "$GLOBAL_CAPABILITIES_JSON" --argjson task "$TASK_CAPABILITIES_JSON" '$global + $task' 2>/dev/null || echo "{}")
+
+RESOLVED_TOOLS_ALLOWLIST_JSON="$TASK_TOOLS_ALLOWLIST_JSON"
+if [[ -z "$RESOLVED_TOOLS_ALLOWLIST_JSON" || "$RESOLVED_TOOLS_ALLOWLIST_JSON" == "null" ]]; then
+    RESOLVED_TOOLS_ALLOWLIST_JSON="$GLOBAL_TOOLS_ALLOWLIST_JSON"
+fi
+if [[ -z "$RESOLVED_TOOLS_ALLOWLIST_JSON" || "$RESOLVED_TOOLS_ALLOWLIST_JSON" == "null" ]]; then
+    RESOLVED_TOOLS_ALLOWLIST_JSON="[]"
+fi
+
+RESOLVED_CAPTURE_ENV_JSON="$TASK_CAPTURE_ENV_JSON"
+if [[ -z "$RESOLVED_CAPTURE_ENV_JSON" || "$RESOLVED_CAPTURE_ENV_JSON" == "null" ]]; then
+    RESOLVED_CAPTURE_ENV_JSON="$GLOBAL_CAPTURE_ENV_JSON"
+fi
+if [[ -z "$RESOLVED_CAPTURE_ENV_JSON" || "$RESOLVED_CAPTURE_ENV_JSON" == "null" ]]; then
+    RESOLVED_CAPTURE_ENV_JSON="[]"
+fi
+
+CAP_ALLOW_BROWSER=$(capability_allowed "browser")
+CAP_ALLOW_MCP=$(capability_allowed "mcp")
+CAP_ALLOW_GIT=$(capability_allowed "git")
+
+BROWSER_MCP_EXPLICIT=$(feature_is_set "browser_mcp")
+if [[ "$SWARM_FEATURE_BROWSER_MCP" != "true" && "$BROWSER_MCP_EXPLICIT" != "true" ]]; then
+    if [[ "$SWARM_TASK_NAME" =~ [Rr]esearch && "$CAP_ALLOW_BROWSER" == "true" && "$CAP_ALLOW_MCP" == "true" ]]; then
+        SWARM_FEATURE_BROWSER_MCP="true"
+    fi
+fi
+
+if [[ "$SWARM_FEATURE_BROWSER_MCP" == "true" ]]; then
+    if [[ "$CAP_ALLOW_BROWSER" != "true" || "$CAP_ALLOW_MCP" != "true" ]]; then
+        SWARM_FEATURE_BROWSER_MCP="false"
+    fi
+fi
+
+if [[ "$SWARM_FEATURE_GIT_SYNC" == "true" && "$CAP_ALLOW_GIT" != "true" ]]; then
+    SWARM_FEATURE_GIT_SYNC="false"
 fi
 
 if [[ "$SWARM_FEATURE_DEPS" == "true" && -n "$DEPENDS_ON" ]]; then
@@ -199,10 +304,37 @@ if [[ -n "$SWARM_OUTPUT_DIR" ]]; then
     ENHANCED_PROMPT+="\n\n---\n## Output Directory\nWrite all outputs to: $SWARM_OUTPUT_DIR\n"
 fi
 
+if [[ -n "$RESOLVED_TOOLS_ALLOWLIST_JSON" && "$RESOLVED_TOOLS_ALLOWLIST_JSON" != "[]" && "$RESOLVED_TOOLS_ALLOWLIST_JSON" != "null" ]]; then
+    ALLOWED_TOOLS=$(echo "$RESOLVED_TOOLS_ALLOWLIST_JSON" | jq -r '.[]' 2>/dev/null | paste -sd ", " -)
+    if [[ -n "$ALLOWED_TOOLS" ]]; then
+        ENHANCED_PROMPT+="\n\n---\n## Tool Allowlist\nOnly use these tools: $ALLOWED_TOOLS\n"
+    fi
+fi
+
+if [[ -n "$TASK_REASON" || -n "$TASK_PRIORITY" || -n "$TASK_BUDGET_JSON" ]]; then
+    ENHANCED_PROMPT+="\n\n---\n## Spawn Context\n"
+    if [[ -n "$TASK_REASON" && "$TASK_REASON" != "null" ]]; then
+        ENHANCED_PROMPT+="Reason: $TASK_REASON\n"
+    fi
+    if [[ -n "$TASK_PRIORITY" && "$TASK_PRIORITY" != "null" ]]; then
+        ENHANCED_PROMPT+="Priority: $TASK_PRIORITY\n"
+    fi
+    if [[ -n "$TASK_BUDGET_JSON" && "$TASK_BUDGET_JSON" != "null" ]]; then
+        ENHANCED_PROMPT+="Budget: $TASK_BUDGET_JSON\n"
+    fi
+fi
+
 if [[ "$SWARM_FEATURE_DATA_STORE" == "true" ]]; then
     DEP_DATA=$(get_dependencies_data "$SWARM_SESSION" "$DEPENDS_ON" | jq -s '.' 2>/dev/null)
     if [[ -n "$DEP_DATA" && "$DEP_DATA" != "null" ]]; then
         ENHANCED_PROMPT+="\n\n---\n## Structured Data From Dependencies\n$DEP_DATA\n"
+    fi
+fi
+
+if [[ -f "$MEMORY_FILE" ]]; then
+    MEMORY_PAYLOAD=$(cat "$MEMORY_FILE")
+    if [[ -n "$MEMORY_PAYLOAD" ]]; then
+        ENHANCED_PROMPT+="\n\n---\n## Swarm Memory\n$MEMORY_PAYLOAD\n"
     fi
 fi
 
@@ -239,7 +371,7 @@ if [[ "$SWARM_FEATURE_BROWSER_MCP" == "true" ]]; then
         else
             BROWSER_MCP_ENV_JSON=""
         fi
-        MCP_CONFIG_FILE="$(mktemp "$OUTPUT_DIR/.swarm-mcp-XXXXXX.json")"
+        MCP_CONFIG_FILE="$(mktemp "${TMPDIR:-/tmp}/swarm-mcp-XXXXXX")"
         if [[ -n "$BROWSER_MCP_ENV_JSON" ]]; then
             jq -n \
                 --arg command "$BROWSER_MCP_COMMAND" \
@@ -302,20 +434,26 @@ if [[ -n "$MCP_CONFIG_FILE" ]]; then
         CLAUDE_CMD+=(--strict-mcp-config)
     fi
 fi
-
-if [[ "$CLAUDE_FLAGS" == *"--dangerously-skip-permissions"* ]]; then
-    CLAUDE_CMD_PRINT=("${CLAUDE_CMD[@]}" --print)
-    "${CLAUDE_CMD_PRINT[@]}" < "$ENHANCED_PROMPT_FILE" | tee "$OUTPUT_FILE"
-    EXIT_CODE=${PIPESTATUS[0]}
+HARNESS_BIN="${HARNESS_BIN:-$META_AUTOMATION_HOME/bin/swarm-harness}"
+if [[ ! -x "$HARNESS_BIN" ]]; then
+    echo "swarm-harness not found at $HARNESS_BIN" >&2
+    EXIT_CODE=1
 else
-    if command -v script &> /dev/null; then
-        CLAUDE_CMD_STR=$(printf '%q ' "${CLAUDE_CMD[@]}")
-        script -q /dev/null bash -c "$CLAUDE_CMD_STR < \"$ENHANCED_PROMPT_FILE\"" | tee "$OUTPUT_FILE"
-        EXIT_CODE=${PIPESTATUS[0]}
-    else
-        "${CLAUDE_CMD[@]}" "$(cat "$ENHANCED_PROMPT_FILE")" | tee "$OUTPUT_FILE"
-        EXIT_CODE=${PIPESTATUS[0]}
-    fi
+    "$HARNESS_BIN" run \
+        --session "$SWARM_SESSION" \
+        --task "$SWARM_TASK_NAME" \
+        --dir "$SWARM_TASK_DIR" \
+        --prompt "$ENHANCED_PROMPT_FILE" \
+        --original-prompt "$SWARM_PROMPT_FILE" \
+        --capabilities "$RESOLVED_CAPABILITIES_JSON" \
+        --tools-allowlist "$RESOLVED_TOOLS_ALLOWLIST_JSON" \
+        --budget "${TASK_BUDGET_JSON:-{}}" \
+        --capture-env "$RESOLVED_CAPTURE_ENV_JSON" \
+        --mcp-config "$MCP_CONFIG_FILE" \
+        --mcp-strict "$MCP_STRICT" \
+        --output-log "$OUTPUT_FILE" \
+        -- "${CLAUDE_CMD[@]}"
+    EXIT_CODE=$?
 fi
 
 kill "$HEARTBEAT_PID" 2>/dev/null || true
@@ -334,9 +472,19 @@ if [[ $EXIT_CODE -eq 0 ]]; then
             swarm_redis RPUSH "swarm:${SWARM_SESSION}:spawn" "$SPAWN_PAYLOAD" >/dev/null
         fi
     fi
+    if [[ -f "$MEMORY_FILE" ]]; then
+        MEMORY_PAYLOAD=$(cat "$MEMORY_FILE")
+        if [[ -n "$MEMORY_PAYLOAD" ]]; then
+            set_swarm_memory "$SWARM_SESSION" "$MEMORY_PAYLOAD"
+        fi
+    fi
     if [[ "$SWARM_FEATURE_ORCHESTRATOR" == "true" && -f "$ITERATE_FILE" ]]; then
         ITERATE_PAYLOAD=$(cat "$ITERATE_FILE")
         if [[ -n "$ITERATE_PAYLOAD" ]]; then
+            QUALITY_PAYLOAD=$(echo "$ITERATE_PAYLOAD" | jq -c '{quality: .quality, remaining_issues: .remaining_issues, reason: .reason} | with_entries(select(.value != null))' 2>/dev/null)
+            if [[ -n "$QUALITY_PAYLOAD" && "$QUALITY_PAYLOAD" != "{}" ]]; then
+                set_swarm_quality "$SWARM_SESSION" "$QUALITY_PAYLOAD"
+            fi
             ITERATE_STOP=$(echo "$ITERATE_PAYLOAD" | jq -r '.stop // false' 2>/dev/null)
             if [[ "$ITERATE_STOP" != "true" ]]; then
                 ITERATE_SPAWN=$(echo "$ITERATE_PAYLOAD" | jq -c '.spawn // empty' 2>/dev/null)

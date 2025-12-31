@@ -199,3 +199,37 @@ generate_swarm_report() {
 
     log_info "Swarm report written to $log_dir/swarm-report.md"
 }
+
+set_swarm_memory() {
+    local session="$1"
+    local json_payload="$2"
+
+    if [[ -z "$json_payload" ]]; then
+        log_warn "No memory payload provided for session $session"
+        return 0
+    fi
+
+    swarm_redis SET "swarm:${session}:memory" "$json_payload" >/dev/null
+}
+
+get_swarm_memory() {
+    local session="$1"
+    swarm_redis --raw GET "swarm:${session}:memory" 2>/dev/null || true
+}
+
+set_swarm_quality() {
+    local session="$1"
+    local json_payload="$2"
+
+    if [[ -z "$json_payload" ]]; then
+        log_warn "No quality payload provided for session $session"
+        return 0
+    fi
+
+    swarm_redis SET "swarm:${session}:quality" "$json_payload" >/dev/null
+}
+
+get_swarm_quality() {
+    local session="$1"
+    swarm_redis --raw GET "swarm:${session}:quality" 2>/dev/null || true
+}

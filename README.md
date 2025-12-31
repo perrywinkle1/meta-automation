@@ -61,6 +61,15 @@ redis-cli ping  # Should return PONG
 # 🐝 Watch agents claim tasks, share patterns, and complete work
 ```
 
+### 🧭 Run Jarvis Orchestrator
+
+```bash
+~/meta-automation/bin/jarvis-orchestrator <session-id> /path/to/project
+```
+
+This loop reads and updates `.swarm-iterate.json` and `.swarm-memory.json`, writes summaries to
+`runs/<session>/summary.json`, and enqueues spawn payloads into Redis.
+
 ## 🦾 Architecture
 
 ### 🪲 Core Components
@@ -69,6 +78,8 @@ redis-cli ping  # Should return PONG
 bin/
   🤖 swarm-coordinator     # Orchestrates the entire swarm session
   🐜 swarm-supervisor      # Background daemon monitoring health
+  🧰 swarm-harness         # Captures run artifacts + enforces capabilities
+  🧭 jarvis-orchestrator   # Persistent loop for iterate/memory/spawn
   🧠 distill-context       # Compresses examples into minimal patterns
 
 agent-scripts/
@@ -84,6 +95,25 @@ lib/
   📦 context-loader.sh     # Manifest-based context loading
   🗜️ context-distiller.sh  # Token optimization utilities
 ```
+
+## 🧭 Jarvis Mode
+
+Jarvis mode adds a persistent orchestrator loop, capability routing, memory, and quality checks while keeping legacy tasks compatible.
+
+- Run a Jarvis session from any repo:
+  - `~/meta-automation/bin/jarvis "your task here"`
+
+- The orchestrator writes `.swarm-iterate.json` with `stop=false` to spawn the next iteration.
+- Spawn payloads accept `reason`, `priority`, `budget`, and `capabilities` at the top level or per-task.
+- Capability routing disables MCP/browser/git unless explicitly allowed by the payload or task features.
+- The harness captures reproducible run artifacts in `runs/<session>/<task>/`.
+- Long-term memory lives in `.swarm-memory.json` and is injected into future prompts.
+- Quality payloads are read from `.swarm-iterate.json` and stored for status reporting.
+
+Recommended workflow:
+1. Run the orchestrator task with `features.orchestrator=true`.
+2. Have it update `.swarm-memory.json` and `.swarm-iterate.json` each iteration.
+3. Allow only required tools via `capabilities` and task-level `features`.
 
 ### 🐝 Redis Data Structures
 
@@ -137,6 +167,7 @@ claude-parallel --swarm-reassign <session-id> <task-name>
       "heartbeat_interval": 30,
       "stale_timeout": 120,
       "pattern_sharing": true,
+      "output_dir": "",
       "features": {
         "deps_scheduler": true,
         "data_store": true,
@@ -145,12 +176,20 @@ claude-parallel --swarm-reassign <session-id> <task-name>
       }
     }
   },
+  "capabilities": { "browser": false, "git": false, "mcp": false },
+  "tools": { "allowlist": ["browser-use"] },
+  "reproducibility": { "capture_env": ["OPENAI_API_KEY"] },
+  "budget": { "max_tokens": 18000, "max_minutes": 20, "max_tasks": 2 },
   "tasks": [
     {
       "name": "🦾 agent-one",
       "prompt": "Your task instructions here...",
       "dir": "/path/to/work",
       "context_files": ["CLAUDE.md"],
+      "budget": { "max_tokens": 18000, "max_minutes": 20, "max_tasks": 1 },
+      "capabilities": { "browser": false, "git": false, "mcp": false },
+      "tools": { "allowlist": ["browser-use"] },
+      "reproducibility": { "capture_env": ["OPENAI_API_KEY"] },
       "features": { "browser_mcp": true },
       "swarm": {
         "broadcast_patterns": ["style", "naming"],
@@ -172,6 +211,34 @@ Enable advanced features globally or per-task:
 | 🎭 `dynamic_spawn` | Generate new tasks from previous phase output |
 | 🌐 `browser_mcp` | Enable browser-use MCP for web research |
 | 🧭 `git_sync` | Auto add/commit/pull/push after task completion |
+
+### 🧭 Capability Routing
+
+Use `capabilities` to explicitly allow or deny heavy tools on a per-spawn or per-task basis:
+
+```json
+{
+  "capabilities": { "browser": true, "mcp": true, "git": false },
+  "tasks": [
+    {
+      "name": "research",
+      "features": { "browser_mcp": true }
+    }
+  ]
+}
+```
+
+Defaults are deny-by-default for `browser`, `mcp`, and `git` unless explicitly allowed.
+
+Optional `capabilities.fs_allowlist` restricts task directories to approved paths.
+
+### 🧰 Reproducible Runs
+
+Each task run writes artifacts to `runs/<session>/<task>/`:
+- `input.json`: prompt + injected context + capabilities + budget + tool allowlist
+- `env.json`: cwd, git state, tool versions, and captured environment variables
+- `result.json`: exit status + duration + output paths
+- `stdout.log`, `stderr.log`, `tool_calls.jsonl`
 
 ### 🌐 Browser MCP Configuration
 
@@ -308,6 +375,8 @@ Agents can write special files to communicate with the orchestrator:
 |------|---------|
 | `bin/swarm-coordinator` | 🤖 Orchestrates a swarm session |
 | `bin/swarm-supervisor` | 🐜 Monitors heartbeats and failures |
+| `bin/swarm-harness` | 🧰 Captures run artifacts and enforces capabilities |
+| `bin/jarvis-orchestrator` | 🧭 Iterates memory/quality and spawns tasks |
 | `lib/swarm-state.sh` | 🗄️ Redis state helpers |
 | `lib/swarm-protocol.sh` | 📨 Protocol helpers for agents |
 | `lib/swarm-patterns.sh` | 🧬 Pattern formatting/extraction |

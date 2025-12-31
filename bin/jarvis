@@ -1,0 +1,130 @@
+#!/bin/bash
+
+set -e
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  jarvis "<task>" [--dir <path>] [--budget-tokens <n>] [--budget-minutes <n>] [--budget-tasks <n>]
+
+Defaults:
+  --dir: current directory
+  --budget-tokens: 18000
+  --budget-minutes: 20
+  --budget-tasks: 2
+USAGE
+}
+
+TASK=""
+TARGET_DIR=""
+BUDGET_TOKENS=18000
+BUDGET_MINUTES=20
+BUDGET_TASKS=2
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dir)
+            TARGET_DIR="$2"
+            shift 2
+            ;;
+        --budget-tokens)
+            BUDGET_TOKENS="$2"
+            shift 2
+            ;;
+        --budget-minutes)
+            BUDGET_MINUTES="$2"
+            shift 2
+            ;;
+        --budget-tasks)
+            BUDGET_TASKS="$2"
+            shift 2
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        *)
+            if [[ -z "$TASK" ]]; then
+                TASK="$1"
+            else
+                TASK="$TASK $1"
+            fi
+            shift
+            ;;
+    esac
+done
+
+if [[ -z "$TASK" ]]; then
+    usage
+    exit 1
+fi
+
+if [[ -z "$TARGET_DIR" ]]; then
+    TARGET_DIR="$(pwd)"
+fi
+
+JARVIS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ORCHESTRATOR_BIN="$JARVIS_DIR/jarvis-orchestrator"
+SWARM_COORDINATOR="$JARVIS_DIR/swarm-coordinator"
+
+if [[ ! -x "$ORCHESTRATOR_BIN" ]]; then
+    echo "jarvis-orchestrator not found at $ORCHESTRATOR_BIN" >&2
+    exit 1
+fi
+
+if [[ ! -x "$SWARM_COORDINATOR" ]]; then
+    echo "swarm-coordinator not found at $SWARM_COORDINATOR" >&2
+    exit 1
+fi
+
+if ! command -v jq &> /dev/null; then
+    echo "jq not found. Install jq to use jarvis." >&2
+    exit 1
+fi
+
+PROMPT=$("$ORCHESTRATOR_BIN" --task "$TASK" --dir "$TARGET_DIR")
+
+TASKS_FILE="/tmp/jarvis-tasks-$(date +%s)-$$.json"
+
+jq -n \
+    --arg dir "$TARGET_DIR" \
+    --arg prompt "$PROMPT" \
+    --argjson budget "{\"max_tokens\": $BUDGET_TOKENS, \"max_minutes\": $BUDGET_MINUTES, \"max_tasks\": $BUDGET_TASKS}" \
+    '{
+      config: {
+        swarm: {
+          enabled: true,
+          output_dir: $dir,
+          features: {
+            dynamic_spawn: true,
+            data_store: true
+          }
+        }
+      },
+      tasks: [
+        {
+          name: "jarvis-orchestrator",
+          prompt: $prompt,
+          dir: $dir,
+          budget: $budget,
+          capabilities: {
+            browser: false,
+            mcp: false,
+            git: false,
+            write: true,
+            fs_allowlist: [$dir]
+          },
+          features: {
+            orchestrator: true,
+            data_output_file: ".swarm-data.json",
+            spawn_file: ".swarm-spawn.json",
+            iterate_file: ".swarm-iterate.json",
+            memory_file: ".swarm-memory.json"
+          }
+        }
+      ]
+    }' > "$TASKS_FILE"
+
+export SWARM_EVENT_WATCH_DIR="$TARGET_DIR"
+
+"$SWARM_COORDINATOR" "$TASKS_FILE"

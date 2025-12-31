@@ -40,6 +40,25 @@
       }
     }
   },
+  "reason": "why this spawn was requested",
+  "priority": "normal",
+  "budget": {
+    "max_tokens": 18000,
+    "max_minutes": 20,
+    "max_tasks": 2
+  },
+  "capabilities": {
+    "browser": false,
+    "git": false,
+    "mcp": false,
+    "fs_allowlist": []
+  },
+  "tools": {
+    "allowlist": []
+  },
+  "reproducibility": {
+    "capture_env": []
+  },
   "tasks": [
     {
       "name": "example-task",
@@ -49,12 +68,30 @@
       "context_files": [],
       "branch": "agent/example-task",
       "priority": "high",
+      "reason": "optional spawn context for this task",
+      "budget": {
+        "max_tokens": 18000,
+        "max_minutes": 20,
+        "max_tasks": 1
+      },
       "timeout_minutes": 30,
       "validation": {
         "files_must_exist": ["src/example.py"],
         "command": "python -c 'import example'"
       },
       "exports": ["src/*.py"],
+      "capabilities": {
+        "browser": false,
+        "git": false,
+        "mcp": false,
+        "fs_allowlist": []
+      },
+      "tools": {
+        "allowlist": []
+      },
+      "reproducibility": {
+        "capture_env": []
+      },
       "swarm": {
         "can_parallelize": true,
         "broadcast_patterns": ["style", "import", "naming"],
@@ -82,7 +119,8 @@
         "git_commit_message": "swarm: task",
         "data_output_file": ".swarm-data.json",
         "spawn_file": ".swarm-spawn.json",
-        "iterate_file": ".swarm-iterate.json"
+        "iterate_file": ".swarm-iterate.json",
+        "memory_file": ".swarm-memory.json"
       }
     }
   ],

@@ -5,6 +5,7 @@ set -e
 SESSION="$1"
 STALE_TIMEOUT="${2:-120}"
 SWARM_DYNAMIC_SPAWN="${SWARM_DYNAMIC_SPAWN:-0}"
+SWARM_EVENT_WATCH_DIR="${SWARM_EVENT_WATCH_DIR:-${SWARM_OUTPUT_DIR:-}}"
 
 SUPERVISOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
@@ -13,9 +14,47 @@ source "$SUPERVISOR_DIR/../lib/logging.sh"
 source "$SUPERVISOR_DIR/../lib/swarm-state.sh"
 
 IDLE_CYCLES=0
+ITERATE_MTIME=0
+MEMORY_MTIME=0
+
+file_mtime() {
+    local file="$1"
+    if [[ ! -f "$file" ]]; then
+        echo 0
+        return 0
+    fi
+    if stat -f %m "$file" >/dev/null 2>&1; then
+        stat -f %m "$file"
+    else
+        stat -c %Y "$file"
+    fi
+}
 
 while true; do
     check_stale_agents "$SESSION" "$STALE_TIMEOUT"
+
+    if [[ -n "$SWARM_EVENT_WATCH_DIR" ]]; then
+        ITERATE_FILE="$SWARM_EVENT_WATCH_DIR/.swarm-iterate.json"
+        MEMORY_FILE="$SWARM_EVENT_WATCH_DIR/.swarm-memory.json"
+        NEW_ITERATE_MTIME=$(file_mtime "$ITERATE_FILE")
+        NEW_MEMORY_MTIME=$(file_mtime "$MEMORY_FILE")
+
+        if [[ "$NEW_ITERATE_MTIME" -gt "$ITERATE_MTIME" ]]; then
+            ITERATE_MTIME="$NEW_ITERATE_MTIME"
+            swarm_redis XADD "swarm:${SESSION}:messages" '*' \
+                type "event" file "$ITERATE_FILE" mtime "$ITERATE_MTIME" >/dev/null
+            log_info "Detected iterate update: $ITERATE_FILE"
+            IDLE_CYCLES=0
+        fi
+
+        if [[ "$NEW_MEMORY_MTIME" -gt "$MEMORY_MTIME" ]]; then
+            MEMORY_MTIME="$NEW_MEMORY_MTIME"
+            swarm_redis XADD "swarm:${SESSION}:messages" '*' \
+                type "event" file "$MEMORY_FILE" mtime "$MEMORY_MTIME" >/dev/null
+            log_info "Detected memory update: $MEMORY_FILE"
+            IDLE_CYCLES=0
+        fi
+    fi
 
     if [[ "$SWARM_DYNAMIC_SPAWN" == "1" ]]; then
         SPAWN_PAYLOAD=$(swarm_redis --raw LPOP "swarm:${SESSION}:spawn" || true)

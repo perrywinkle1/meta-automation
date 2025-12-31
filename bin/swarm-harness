@@ -1,0 +1,466 @@
+#!/bin/bash
+
+set -e
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  swarm-harness run --session <session> --task <task> --dir <dir> \
+    --prompt <enhanced-prompt-file> --original-prompt <prompt-file> \
+    --capabilities <json> --tools-allowlist <json> --budget <json> \
+    --capture-env <json> --mcp-config <path> --mcp-strict <true|false> \
+    --output-log <path> --runs-dir <dir> -- <command...>
+
+  swarm-harness replay <run-dir> -- <command...>
+USAGE
+}
+
+json_normalize_object() {
+    local value="$1"
+    if [[ -z "$value" || "$value" == "null" ]]; then
+        echo "{}"
+        return 0
+    fi
+    echo "$value"
+}
+
+json_normalize_array() {
+    local value="$1"
+    if [[ -z "$value" || "$value" == "null" ]]; then
+        echo "[]"
+        return 0
+    fi
+    echo "$value"
+}
+
+capability_value() {
+    local capabilities_json="$1"
+    local capability="$2"
+
+    if echo "$capabilities_json" | jq -e --arg key "$capability" 'has($key)' >/dev/null 2>&1; then
+        echo "$capabilities_json" | jq -r --arg key "$capability" '.[$key]' 2>/dev/null
+        return 0
+    fi
+
+    echo ""
+}
+
+capability_allowed() {
+    local capabilities_json="$1"
+    local capability="$2"
+    local value
+
+    value=$(capability_value "$capabilities_json" "$capability")
+    if [[ -z "$value" ]]; then
+        echo "false"
+        return 0
+    fi
+    echo "$value"
+}
+
+allowlist_contains() {
+    local allowlist_json="$1"
+    local tool_name="$2"
+
+    if [[ -z "$allowlist_json" ]]; then
+        return 1
+    fi
+
+    echo "$allowlist_json" | jq -e --arg tool "$tool_name" 'type == "array" and any(.[]; . == $tool)' >/dev/null 2>&1
+}
+
+log_tool_call() {
+    local file="$1"
+    local name="$2"
+    local args="$3"
+    local start_ts="$4"
+    local end_ts="$5"
+    local status="$6"
+    local error_msg="$7"
+
+    if [[ -n "$error_msg" ]]; then
+        jq -n \
+            --arg name "$name" \
+            --arg args "$args" \
+            --arg start "$start_ts" \
+            --arg end "$end_ts" \
+            --arg status "$status" \
+            --arg error "$error_msg" \
+            '{name: $name, args: $args, start: $start, end: $end, status: $status, error: $error}' \
+            >> "$file"
+    else
+        jq -n \
+            --arg name "$name" \
+            --arg args "$args" \
+            --arg start "$start_ts" \
+            --arg end "$end_ts" \
+            --arg status "$status" \
+            '{name: $name, args: $args, start: $start, end: $end, status: $status}' \
+            >> "$file"
+    fi
+}
+
+write_env_capture() {
+    local capture_json="$1"
+    local output_file="$2"
+    local env_json="{}"
+
+    if echo "$capture_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
+        while read -r var_name; do
+            if [[ -z "$var_name" ]]; then
+                continue
+            fi
+            local value
+            value=$(printenv "$var_name" || true)
+            if [[ -n "$value" ]]; then
+                env_json=$(echo "$env_json" | jq --arg key "$var_name" --arg val "$value" '. + {($key): $val}')
+            fi
+        done <<< "$(echo "$capture_json" | jq -r '.[]')"
+    fi
+
+    echo "$env_json" > "$output_file"
+}
+
+run_command() {
+    local prompt_file="$1"
+    local output_log="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    shift 4
+    local cmd=("$@")
+    local exit_code=0
+
+    if [[ -n "$CLAUDE_FLAGS" && "$CLAUDE_FLAGS" == *"--dangerously-skip-permissions"* ]]; then
+        if [[ " ${cmd[*]} " != *" --print "* ]]; then
+            cmd+=(--print)
+        fi
+        "${cmd[@]}" < "$prompt_file" \
+            > >(tee "$stdout_log" "$output_log") \
+            2> >(tee "$stderr_log" >&2)
+        exit_code=${PIPESTATUS[0]}
+        echo "$exit_code"
+        return 0
+    fi
+
+    if command -v script &> /dev/null; then
+        local cmd_str
+        cmd_str=$(printf '%q ' "${cmd[@]}")
+        script -q /dev/null bash -c "$cmd_str < \"$prompt_file\"" | tee "$stdout_log" "$output_log"
+        exit_code=${PIPESTATUS[0]}
+        : > "$stderr_log"
+        echo "$exit_code"
+        return 0
+    fi
+
+    "${cmd[@]}" < "$prompt_file" \
+        > >(tee "$stdout_log" "$output_log") \
+        2> >(tee "$stderr_log" >&2)
+    exit_code=${PIPESTATUS[0]}
+    echo "$exit_code"
+}
+
+command="$1"
+if [[ -z "$command" ]]; then
+    usage
+    exit 1
+fi
+
+if [[ "$command" == "replay" ]]; then
+    shift
+    RUN_DIR="$1"
+    shift
+    if [[ -z "$RUN_DIR" || ! -d "$RUN_DIR" ]]; then
+        echo "Replay run dir not found: $RUN_DIR" >&2
+        exit 1
+    fi
+    if [[ "$1" != "--" ]]; then
+        echo "Replay requires command after --" >&2
+        exit 1
+    fi
+    shift
+    if [[ $# -eq 0 ]]; then
+        echo "Replay requires a command to execute" >&2
+        exit 1
+    fi
+
+    INPUT_FILE="$RUN_DIR/input.json"
+    ENV_FILE="$RUN_DIR/env.json"
+    if [[ ! -f "$INPUT_FILE" ]]; then
+        echo "Replay input.json not found in $RUN_DIR" >&2
+        exit 1
+    fi
+
+    PROMPT_FILE="$RUN_DIR/replay-prompt.txt"
+    echo "$(jq -r '.injected_context // .prompt // ""' "$INPUT_FILE")" > "$PROMPT_FILE"
+
+    if [[ -f "$ENV_FILE" ]]; then
+        while IFS=$'\t' read -r key value; do
+            if [[ -n "$key" ]]; then
+                export "$key"="$value"
+            fi
+        done <<< "$(jq -r '.env_allowlist | to_entries[] | @tsv' "$ENV_FILE" 2>/dev/null || true)"
+    fi
+
+    OUTPUT_LOG="$RUN_DIR/stdout.log"
+    STDOUT_LOG="$RUN_DIR/stdout.log"
+    STDERR_LOG="$RUN_DIR/stderr.log"
+    TOOL_LOG="$RUN_DIR/tool_calls.jsonl"
+    START_TS=$(date +%s)
+    log_tool_call "$TOOL_LOG" "replay" "$*" "$START_TS" "" "started" ""
+    EXIT_CODE=$(run_command "$PROMPT_FILE" "$OUTPUT_LOG" "$STDOUT_LOG" "$STDERR_LOG" "$@")
+    END_TS=$(date +%s)
+    if [[ "$EXIT_CODE" -eq 0 ]]; then
+        log_tool_call "$TOOL_LOG" "replay" "$*" "$START_TS" "$END_TS" "ok" ""
+    else
+        log_tool_call "$TOOL_LOG" "replay" "$*" "$START_TS" "$END_TS" "error" "exit $EXIT_CODE"
+    fi
+    exit "$EXIT_CODE"
+fi
+
+if [[ "$command" != "run" ]]; then
+    usage
+    exit 1
+fi
+shift
+
+SESSION=""
+TASK=""
+TASK_DIR=""
+PROMPT_FILE=""
+ORIGINAL_PROMPT_FILE=""
+CAPABILITIES_JSON="{}"
+TOOLS_ALLOWLIST_JSON="[]"
+BUDGET_JSON="{}"
+CAPTURE_ENV_JSON="[]"
+MCP_CONFIG_FILE=""
+MCP_STRICT="false"
+OUTPUT_LOG=""
+RUNS_DIR="${SWARM_RUNS_DIR:-runs}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --session)
+            SESSION="$2"
+            shift 2
+            ;;
+        --task)
+            TASK="$2"
+            shift 2
+            ;;
+        --dir)
+            TASK_DIR="$2"
+            shift 2
+            ;;
+        --prompt)
+            PROMPT_FILE="$2"
+            shift 2
+            ;;
+        --original-prompt)
+            ORIGINAL_PROMPT_FILE="$2"
+            shift 2
+            ;;
+        --capabilities)
+            CAPABILITIES_JSON="$2"
+            shift 2
+            ;;
+        --tools-allowlist)
+            TOOLS_ALLOWLIST_JSON="$2"
+            shift 2
+            ;;
+        --budget)
+            BUDGET_JSON="$2"
+            shift 2
+            ;;
+        --capture-env)
+            CAPTURE_ENV_JSON="$2"
+            shift 2
+            ;;
+        --mcp-config)
+            MCP_CONFIG_FILE="$2"
+            shift 2
+            ;;
+        --mcp-strict)
+            MCP_STRICT="$2"
+            shift 2
+            ;;
+        --output-log)
+            OUTPUT_LOG="$2"
+            shift 2
+            ;;
+        --runs-dir)
+            RUNS_DIR="$2"
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+if [[ -z "$SESSION" || -z "$TASK" || -z "$TASK_DIR" || -z "$PROMPT_FILE" ]]; then
+    echo "Missing required arguments for run" >&2
+    usage
+    exit 1
+fi
+
+if [[ $# -eq 0 ]]; then
+    echo "Missing command to execute" >&2
+    usage
+    exit 1
+fi
+
+CAPABILITIES_JSON=$(json_normalize_object "$CAPABILITIES_JSON")
+TOOLS_ALLOWLIST_JSON=$(json_normalize_array "$TOOLS_ALLOWLIST_JSON")
+BUDGET_JSON=$(json_normalize_object "$BUDGET_JSON")
+CAPTURE_ENV_JSON=$(json_normalize_array "$CAPTURE_ENV_JSON")
+
+CAP_BROWSER=$(capability_allowed "$CAPABILITIES_JSON" "browser")
+CAP_MCP=$(capability_allowed "$CAPABILITIES_JSON" "mcp")
+CAP_GIT=$(capability_allowed "$CAPABILITIES_JSON" "git")
+CAP_WRITE=$(capability_allowed "$CAPABILITIES_JSON" "write")
+CAP_FS_ALLOWLIST=$(capability_value "$CAPABILITIES_JSON" "fs_allowlist")
+
+if [[ -n "$CAP_FS_ALLOWLIST" && "$CAP_FS_ALLOWLIST" != "null" ]]; then
+    if ! echo "$CAP_FS_ALLOWLIST" | jq -e 'type == "array"' >/dev/null 2>&1; then
+        echo "capabilities.fs_allowlist must be an array" >&2
+        exit 1
+    fi
+    FS_ALLOWED="false"
+    while read -r allowed_path; do
+        if [[ -z "$allowed_path" ]]; then
+            continue
+        fi
+        if [[ "$TASK_DIR" == "$allowed_path" || "$TASK_DIR" == "$allowed_path"/* ]]; then
+            FS_ALLOWED="true"
+            break
+        fi
+    done <<< "$(echo "$CAP_FS_ALLOWLIST" | jq -r '.[]')"
+    if [[ "$FS_ALLOWED" != "true" ]]; then
+        echo "Task directory $TASK_DIR is outside capabilities.fs_allowlist" >&2
+        exit 1
+    fi
+fi
+
+if [[ -n "$MCP_CONFIG_FILE" && ( "$CAP_BROWSER" != "true" || "$CAP_MCP" != "true" ) ]]; then
+    echo "MCP config provided but browser/mcp capabilities are not allowed" >&2
+    exit 1
+fi
+
+ALLOWLIST_HAS_TOOLS=$(echo "$TOOLS_ALLOWLIST_JSON" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1 && echo "true" || echo "false")
+if [[ "$ALLOWLIST_HAS_TOOLS" == "true" && -n "$MCP_CONFIG_FILE" ]]; then
+    if ! allowlist_contains "$TOOLS_ALLOWLIST_JSON" "browser-use" && ! allowlist_contains "$TOOLS_ALLOWLIST_JSON" "browser"; then
+        echo "MCP config provided but tools.allowlist does not include browser-use" >&2
+        exit 1
+    fi
+fi
+
+RUN_DIR="$RUNS_DIR/$SESSION/$TASK"
+mkdir -p "$RUN_DIR"
+
+INPUT_FILE="$RUN_DIR/input.json"
+ENV_FILE="$RUN_DIR/env.json"
+RESULT_FILE="$RUN_DIR/result.json"
+STDOUT_LOG="$RUN_DIR/stdout.log"
+STDERR_LOG="$RUN_DIR/stderr.log"
+TOOL_LOG="$RUN_DIR/tool_calls.jsonl"
+
+if [[ -z "$OUTPUT_LOG" ]]; then
+    OUTPUT_LOG="$STDOUT_LOG"
+fi
+
+ORIGINAL_PROMPT_JSON="\"\""
+INJECTED_CONTEXT_JSON="\"\""
+if [[ -n "$ORIGINAL_PROMPT_FILE" && -f "$ORIGINAL_PROMPT_FILE" ]]; then
+    ORIGINAL_PROMPT_JSON=$(jq -Rs '.' < "$ORIGINAL_PROMPT_FILE")
+fi
+if [[ -f "$PROMPT_FILE" ]]; then
+    INJECTED_CONTEXT_JSON=$(jq -Rs '.' < "$PROMPT_FILE")
+fi
+
+jq -n \
+    --arg task "$TASK" \
+    --argjson prompt "$ORIGINAL_PROMPT_JSON" \
+    --argjson injected_context "$INJECTED_CONTEXT_JSON" \
+    --argjson capabilities "$CAPABILITIES_JSON" \
+    --argjson tools_allowlist "$TOOLS_ALLOWLIST_JSON" \
+    --argjson budget "$BUDGET_JSON" \
+    '{task: $task, prompt: $prompt, injected_context: $injected_context, capabilities: $capabilities, tools_allowlist: $tools_allowlist, budget: $budget}' \
+    > "$INPUT_FILE"
+
+GIT_HEAD=""
+GIT_STATUS=""
+if git -C "$TASK_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    GIT_HEAD=$(git -C "$TASK_DIR" rev-parse HEAD 2>/dev/null || true)
+    GIT_STATUS=$(git -C "$TASK_DIR" status --porcelain=v1 2>/dev/null || true)
+fi
+
+CLAUDE_VERSION=""
+UV_VERSION=""
+PYTHON_VERSION=""
+if command -v claude >/dev/null 2>&1; then
+    CLAUDE_VERSION=$(claude --version 2>/dev/null | head -n 1 || true)
+fi
+if command -v uv >/dev/null 2>&1; then
+    UV_VERSION=$(uv --version 2>/dev/null | head -n 1 || true)
+fi
+if command -v python >/dev/null 2>&1; then
+    PYTHON_VERSION=$(python --version 2>&1 | head -n 1 || true)
+fi
+
+ENV_ALLOWLIST_FILE="$RUN_DIR/env_allowlist.json"
+write_env_capture "$CAPTURE_ENV_JSON" "$ENV_ALLOWLIST_FILE"
+ENV_ALLOWLIST_JSON=$(cat "$ENV_ALLOWLIST_FILE")
+
+jq -n \
+    --arg cwd "$TASK_DIR" \
+    --arg git_head "$GIT_HEAD" \
+    --arg git_status "$GIT_STATUS" \
+    --arg claude_version "$CLAUDE_VERSION" \
+    --arg uv_version "$UV_VERSION" \
+    --arg python_version "$PYTHON_VERSION" \
+    --argjson env_allowlist "$ENV_ALLOWLIST_JSON" \
+    '{cwd: $cwd, git_head: $git_head, git_status: $git_status, tool_versions: {claude: $claude_version, uv: $uv_version, python: $python_version}, env_allowlist: $env_allowlist}' \
+    > "$ENV_FILE"
+
+START_TS=$(date +%s)
+CMD_NAME="$1"
+CMD_ARGS=$(printf '%q ' "$@")
+log_tool_call "$TOOL_LOG" "$CMD_NAME" "$CMD_ARGS" "$START_TS" "" "started" ""
+
+START_TIME=$(date +%s)
+EXIT_CODE=$(run_command "$PROMPT_FILE" "$OUTPUT_LOG" "$STDOUT_LOG" "$STDERR_LOG" "$@")
+END_TIME=$(date +%s)
+DURATION=$((END_TIME - START_TIME))
+
+if [[ "$EXIT_CODE" -eq 0 ]]; then
+    STATUS="complete"
+    log_tool_call "$TOOL_LOG" "$CMD_NAME" "$CMD_ARGS" "$START_TS" "$END_TIME" "ok" ""
+else
+    STATUS="failed"
+    log_tool_call "$TOOL_LOG" "$CMD_NAME" "$CMD_ARGS" "$START_TS" "$END_TIME" "error" "exit $EXIT_CODE"
+fi
+
+jq -n \
+    --arg status "$STATUS" \
+    --argjson exit_code "$EXIT_CODE" \
+    --argjson duration_sec "$DURATION" \
+    --arg stdout_log "$STDOUT_LOG" \
+    --arg stderr_log "$STDERR_LOG" \
+    '{status: $status, exit_code: $exit_code, duration_sec: $duration_sec, outputs: {stdout: $stdout_log, stderr: $stderr_log}, errors: []}' \
+    > "$RESULT_FILE"
+
+if [[ "$CAP_GIT" != "true" && -n "$GIT_STATUS" ]]; then
+    :
+fi
+
+if [[ "$CAP_WRITE" != "true" ]]; then
+    :
+fi
+
+exit "$EXIT_CODE"
