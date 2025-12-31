@@ -1,0 +1,102 @@
+#!/bin/bash
+#
+# jarvis-worker - Start the Jarvis DBOS durable execution worker
+#
+# This worker provides a REST API for submitting and monitoring Jarvis jobs
+# with durable execution (survives crashes, resumes from checkpoints).
+#
+# Usage:
+#   jarvis-worker              # Start the worker
+#   jarvis-worker --setup      # Set up Postgres database
+#   jarvis-worker --config     # Show configuration
+#   jarvis-worker --port 8080  # Start on different port
+#
+# Environment:
+#   DBOS_DATABASE_URL     - Postgres connection string
+#   JARVIS_API_PORT       - API port (default: 8000)
+#   META_AUTOMATION_HOME  - Path to meta-automation
+#
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+META_HOME="${META_AUTOMATION_HOME:-$(dirname "$SCRIPT_DIR")}"
+DBOS_DIR="$META_HOME/dbos"
+
+# Check if DBOS directory exists
+if [[ ! -d "$DBOS_DIR" ]]; then
+    echo "ERROR: DBOS directory not found at $DBOS_DIR" >&2
+    exit 1
+fi
+
+# Check for Python
+if ! command -v python3 &>/dev/null; then
+    echo "ERROR: python3 not found" >&2
+    exit 1
+fi
+
+# Check for virtual environment or install dependencies
+VENV_DIR="$DBOS_DIR/.venv"
+if [[ ! -d "$VENV_DIR" ]]; then
+    echo "Creating virtual environment..."
+    python3 -m venv "$VENV_DIR"
+    source "$VENV_DIR/bin/activate"
+    echo "Installing dependencies..."
+    pip install -q -r "$DBOS_DIR/requirements.txt"
+else
+    source "$VENV_DIR/bin/activate"
+fi
+
+# Set META_AUTOMATION_HOME for the worker
+export META_AUTOMATION_HOME="$META_HOME"
+
+# Handle arguments
+case "$1" in
+    --setup)
+        python3 "$DBOS_DIR/main.py" --setup-db
+        ;;
+    --config)
+        python3 "$DBOS_DIR/main.py" --config
+        ;;
+    --help|-h)
+        cat <<'HELP'
+jarvis-worker - Durable Execution Worker for Jarvis
+
+USAGE:
+    jarvis-worker [OPTIONS]
+
+OPTIONS:
+    --setup         Set up Postgres database
+    --config        Show current configuration
+    --port <PORT>   Start on specified port (default: 8000)
+    --help, -h      Show this help
+
+EXAMPLES:
+    # Start the worker
+    jarvis-worker
+
+    # Start on port 8080
+    jarvis-worker --port 8080
+
+    # Set up database first
+    jarvis-worker --setup
+
+API ENDPOINTS:
+    POST /jobs          Submit a job
+    GET  /jobs          List all jobs
+    GET  /jobs/{id}     Get job status
+    POST /batch         Submit batch of jobs
+    GET  /health        Health check
+
+ENVIRONMENT:
+    DBOS_DATABASE_URL     Postgres connection string
+    JARVIS_API_PORT       API port (default: 8000)
+    META_AUTOMATION_HOME  Path to meta-automation
+    JARVIS_WORKSPACE      Default working directory
+
+HELP
+        ;;
+    *)
+        python3 "$DBOS_DIR/main.py" "$@"
+        ;;
+esac
