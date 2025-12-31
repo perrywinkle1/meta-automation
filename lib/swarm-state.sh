@@ -2,9 +2,9 @@
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
-source "$SCRIPT_DIR/logging.sh"
+source "$STATE_LIB_DIR/logging.sh"
 
 SWARM_REDIS_URL="${SWARM_REDIS_URL:-${REDIS_URL:-}}"
 

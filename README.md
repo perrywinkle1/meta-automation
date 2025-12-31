@@ -171,6 +171,60 @@ Enable advanced features globally or per-task:
 | 💾 `data_store` | Allow agents to write structured data for downstream tasks |
 | 🎭 `dynamic_spawn` | Generate new tasks from previous phase output |
 | 🌐 `browser_mcp` | Enable browser-use MCP for web research |
+| 🧭 `git_sync` | Auto add/commit/pull/push after task completion |
+
+### 🌐 Browser MCP Configuration
+
+By default, swarm tasks with `browser_mcp: true` launch the MCP server using:
+
+```
+uvx browser-use[cli] --mcp
+```
+
+You can override this per-task or globally:
+
+```json
+{
+  "features": {
+    "browser_mcp": true,
+    "browser_mcp_command": "bash",
+    "browser_mcp_args": [
+      "-lc",
+      "cd /Users/jakewinkler/clonetidewave/browser-use && uvx browser-use[cli] --mcp"
+    ]
+  }
+}
+```
+
+Optional fields:
+- `browser_mcp_config`: path to a prebuilt MCP config JSON to pass to Claude.
+- `browser_mcp_env`: JSON object of env vars for the MCP server (avoid secrets in tasks files).
+- `browser_mcp_strict`: when true, pass `--strict-mcp-config` to Claude.
+
+### 🧭 Git Sync Options
+
+Enable for continuity across swarm runs. Defaults are conservative and quiet.
+
+```json
+{
+  "features": {
+    "git_sync": true,
+    "git_commit_message": "swarm: ideation pass",
+    "git_pull_rebase": true,
+    "git_remote": "origin",
+    "git_branch": ""
+  }
+}
+```
+
+Optional fields:
+- `git_add`: stage changes before commit (default true).
+- `git_commit`: commit staged changes (default true).
+- `git_pull`: pull updates before pushing (default true).
+- `git_push`: push after commit (default true).
+- `git_pull_rebase`: use `git pull --rebase` (default true).
+- `git_remote`: remote name (default `origin`).
+- `git_branch`: branch to pull/push (default current).
 
 ### 🦋 Per-Task Output Files
 

@@ -1,0 +1,603 @@
+#!/bin/bash
+#
+# claude-parallel v2.0 - Spawn multiple Claude Code sessions in tmux
+#
+# IMPROVEMENTS OVER V1:
+#   - Uses wrapper scripts with heredocs instead of inline prompts (fixes truncation!)
+#   - Persists prompt files for debugging and resumption
+#   - Adds --status command to check on running agents
+#   - Adds --print mode for non-interactive batch execution
+#   - Better error handling and validation
+#
+# Usage:
+#   claude-parallel <tasks.json>              # From JSON file
+#   claude-parallel --from-stdin              # Read JSON from stdin
+#   claude-parallel --terminal <tasks.json>   # Open separate Terminal.app windows
+#   claude-parallel --status <session>        # Check status of running session
+#   claude-parallel --kill <session>          # Kill a parallel session
+#
+# Tasks JSON format:
+# [
+#   {
+#     "name": "task-name",
+#     "prompt": "Your prompt here...",
+#     "dir": "./optional/working/dir",
+#     "context_files": ["optional/file1.md", "optional/file2.ts"]
+#   }
+# ]
+
+set -e
+
+MODE="tmux"
+TASKS_FILE=""
+TASKS_JSON=""
+AUTO_ACCEPT=1  # Enabled by default
+PRINT_MODE=0   # Interactive by default
+DRY_RUN=0
+STATUS_SESSION=""
+KILL_SESSION=""
+MODEL=""
+SWARM_MODE=0
+SWARM_STATUS_SESSION=""
+SWARM_PATTERNS_SESSION=""
+SWARM_MESSAGES_SESSION=""
+SWARM_REASSIGN_SESSION=""
+SWARM_REASSIGN_TASK=""
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --from-stdin)
+            TASKS_JSON=$(cat)
+            shift
+            ;;
+        --terminal)
+            MODE="terminal"
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --auto-accept|-y)
+            AUTO_ACCEPT=1
+            shift
+            ;;
+        --no-auto-accept)
+            AUTO_ACCEPT=0
+            shift
+            ;;
+        --print|-p)
+            PRINT_MODE=1
+            shift
+            ;;
+        --model)
+            MODEL="$2"
+            shift 2
+            ;;
+        --status)
+            STATUS_SESSION="$2"
+            shift 2
+            ;;
+        --kill)
+            KILL_SESSION="$2"
+            shift 2
+            ;;
+        --swarm)
+            SWARM_MODE=1
+            shift
+            ;;
+        --swarm-status)
+            SWARM_STATUS_SESSION="$2"
+            shift 2
+            ;;
+        --swarm-patterns)
+            SWARM_PATTERNS_SESSION="$2"
+            shift 2
+            ;;
+        --swarm-messages)
+            SWARM_MESSAGES_SESSION="$2"
+            shift 2
+            ;;
+        --swarm-reassign)
+            SWARM_REASSIGN_SESSION="$2"
+            SWARM_REASSIGN_TASK="$3"
+            shift 3
+            ;;
+        --list)
+            echo "Active claude-parallel sessions:"
+            tmux ls 2>/dev/null | grep "^claude-parallel" || echo "  (none)"
+            exit 0
+            ;;
+        --help|-h)
+            cat << 'HELP'
+claude-parallel v2.0 - Spawn multiple Claude Code sessions
+
+Usage:
+  claude-parallel <tasks.json>              # From JSON file
+  claude-parallel --from-stdin              # Read JSON from stdin
+  claude-parallel --terminal <tasks.json>   # Separate Terminal windows
+  claude-parallel --dry-run <tasks.json>    # Preview without executing
+  claude-parallel --list                    # List active parallel sessions
+  claude-parallel --status <session>        # Check status of session
+  claude-parallel --kill <session>          # Kill a parallel session
+  claude-parallel --swarm <tasks.json>      # Run in swarm mode
+  claude-parallel --swarm-status <session>  # Show swarm task status
+  claude-parallel --swarm-patterns <session># Show discovered patterns
+  claude-parallel --swarm-messages <session># Tail swarm messages
+  claude-parallel --swarm-reassign <session> <task> # Reassign a task
+
+Options:
+  --auto-accept, -y    Skip all permission prompts (DEFAULT - enabled)
+  --no-auto-accept     Require permission prompts for each action
+  --print, -p          Use non-interactive print mode (for CI/batch)
+  --model <model>      Specify Claude model (e.g., sonnet, opus)
+  --terminal           Open separate Terminal.app windows instead of tmux
+  --dry-run            Preview tasks without spawning sessions
+
+Task JSON format:
+  [
+    {
+      "name": "task-name",
+      "prompt": "Your detailed prompt...",
+      "dir": "./working/directory",
+      "context_files": ["optional/file1.md"]
+    }
+  ]
+
+Swarm JSON format (also supported):
+  {
+    "config": {
+      "swarm": { "enabled": true }
+    },
+    "tasks": [ ... ]
+  }
+HELP
+            exit 0
+            ;;
+        *)
+            TASKS_FILE="$1"
+            shift
+            ;;
+    esac
+done
+
+# Handle --status command
+if [[ -n "$STATUS_SESSION" ]]; then
+    if ! tmux has-session -t "$STATUS_SESSION" 2>/dev/null; then
+        echo "Session not found: $STATUS_SESSION"
+        exit 1
+    fi
+    echo "╭────────────────────────────────────────────────────╮"
+    echo "│  Status: $STATUS_SESSION"
+    echo "╰────────────────────────────────────────────────────╯"
+    tmux list-windows -t "$STATUS_SESSION" -F "  [#I] #W - #{pane_current_command}"
+    echo ""
+    echo "Attach with: tmux attach -t $STATUS_SESSION"
+    exit 0
+fi
+
+# Handle --kill command
+if [[ -n "$KILL_SESSION" ]]; then
+    if tmux has-session -t "$KILL_SESSION" 2>/dev/null; then
+        tmux kill-session -t "$KILL_SESSION"
+        echo "Killed session: $KILL_SESSION"
+        # Clean up temp directory
+        rm -rf "/tmp/claude-parallel-${KILL_SESSION#claude-parallel-}" 2>/dev/null || true
+    else
+        echo "Session not found: $KILL_SESSION"
+        exit 1
+    fi
+    exit 0
+fi
+
+# Handle swarm inspection commands
+if [[ -n "$SWARM_STATUS_SESSION" || -n "$SWARM_PATTERNS_SESSION" || -n "$SWARM_MESSAGES_SESSION" || -n "$SWARM_REASSIGN_SESSION" ]]; then
+    if ! command -v redis-cli &> /dev/null; then
+        echo "Error: redis-cli not found. Install Redis to use swarm commands." >&2
+        exit 1
+    fi
+
+    REDIS_URL="${REDIS_URL:-${SWARM_REDIS_URL:-}}"
+    if [[ -n "$REDIS_URL" ]]; then
+        REDIS_CMD=(redis-cli -u "$REDIS_URL")
+    else
+        REDIS_CMD=(redis-cli)
+    fi
+
+    if [[ -n "$SWARM_STATUS_SESSION" ]]; then
+        echo "Swarm session: $SWARM_STATUS_SESSION"
+        echo ""
+        "${REDIS_CMD[@]}" --raw HGETALL "swarm:${SWARM_STATUS_SESSION}:tasks" | while read -r task; read -r data; do
+            status=$(echo "$data" | jq -r '.status')
+            agent=$(echo "$data" | jq -r '.agent // "N/A"')
+            echo "  $task: $status (agent: $agent)"
+        done
+        exit 0
+    fi
+
+    if [[ -n "$SWARM_PATTERNS_SESSION" ]]; then
+        echo "Patterns for swarm session: $SWARM_PATTERNS_SESSION"
+        "${REDIS_CMD[@]}" --raw LRANGE "swarm:${SWARM_PATTERNS_SESSION}:patterns" 0 -1
+        exit 0
+    fi
+
+    if [[ -n "$SWARM_MESSAGES_SESSION" ]]; then
+        echo "Tailing swarm messages: $SWARM_MESSAGES_SESSION"
+        "${REDIS_CMD[@]}" --raw XREAD BLOCK 0 STREAMS "swarm:${SWARM_MESSAGES_SESSION}:messages" $
+        exit 0
+    fi
+
+    if [[ -n "$SWARM_REASSIGN_SESSION" ]]; then
+        if [[ -z "$SWARM_REASSIGN_TASK" ]]; then
+            echo "Error: Provide a task name to reassign" >&2
+            exit 1
+        fi
+        "${REDIS_CMD[@]}" HDEL "swarm:${SWARM_REASSIGN_SESSION}:claims" "$SWARM_REASSIGN_TASK" >/dev/null
+        "${REDIS_CMD[@]}" HSET "swarm:${SWARM_REASSIGN_SESSION}:tasks" "$SWARM_REASSIGN_TASK" \
+            "{\"status\":\"pending\",\"attempts\":0}" >/dev/null
+        echo "Reassigned task $SWARM_REASSIGN_TASK in session $SWARM_REASSIGN_SESSION"
+        exit 0
+    fi
+fi
+
+# Load tasks
+if [[ -n "$TASKS_FILE" ]]; then
+    if [[ ! -f "$TASKS_FILE" ]]; then
+        echo "Error: Tasks file not found: $TASKS_FILE" >&2
+        exit 1
+    fi
+    TASKS_JSON=$(cat "$TASKS_FILE")
+elif [[ -z "$TASKS_JSON" ]]; then
+    echo "Error: No tasks provided. Use <tasks.json> or --from-stdin" >&2
+    echo "Try: claude-parallel --help" >&2
+    exit 1
+fi
+
+# Validate JSON
+if ! echo "$TASKS_JSON" | jq empty 2>/dev/null; then
+    echo "Error: Invalid JSON in tasks" >&2
+    exit 1
+fi
+
+TASKS_TYPE=$(echo "$TASKS_JSON" | jq -r 'type')
+ENV_SWARM_FEATURES_JSON="${SWARM_FEATURES_JSON:-}"
+if [[ "$TASKS_TYPE" == "object" ]]; then
+    TASKS_ARRAY=$(echo "$TASKS_JSON" | jq '.tasks')
+    TASKS_CONFIG=$(echo "$TASKS_JSON" | jq '.config // {}')
+    SWARM_CONFIG=$(echo "$TASKS_CONFIG" | jq '.swarm // {}')
+    SWARM_FEATURES_JSON=$(echo "$SWARM_CONFIG" | jq -c '.features // {}')
+    SWARM_OUTPUT_DIR=$(echo "$SWARM_CONFIG" | jq -r '.output_dir // empty')
+    if [[ "$SWARM_FEATURES_JSON" == "{}" && -n "$ENV_SWARM_FEATURES_JSON" ]]; then
+        SWARM_FEATURES_JSON="$ENV_SWARM_FEATURES_JSON"
+    fi
+    SWARM_ENABLED_CONFIG=$(echo "$SWARM_CONFIG" | jq -r '.enabled // false')
+    if [[ "$SWARM_ENABLED_CONFIG" == "true" ]]; then
+        SWARM_MODE=1
+    fi
+else
+    TASKS_ARRAY="$TASKS_JSON"
+    TASKS_CONFIG="{}"
+    SWARM_CONFIG="{}"
+    SWARM_FEATURES_JSON="{}"
+    SWARM_OUTPUT_DIR=""
+fi
+
+TASK_COUNT=$(echo "$TASKS_ARRAY" | jq length)
+
+if [[ "$TASK_COUNT" -eq 0 ]]; then
+    echo "Error: No tasks found in JSON" >&2
+    exit 1
+fi
+
+# Swarm entrypoint handoff
+if [[ "$SWARM_MODE" -eq 1 && -z "${SWARM_ENTRY:-}" ]]; then
+    if [[ -z "$TASKS_FILE" ]]; then
+        TASKS_FILE="/tmp/claude-parallel-swarm-$$.json"
+        echo "$TASKS_JSON" > "$TASKS_FILE"
+    fi
+    SWARM_COORDINATOR="${SWARM_COORDINATOR:-$HOME/meta-automation/bin/swarm-coordinator}"
+    if [[ ! -x "$SWARM_COORDINATOR" ]]; then
+        echo "Error: swarm-coordinator not found at $SWARM_COORDINATOR" >&2
+        exit 1
+    fi
+    exec "$SWARM_COORDINATOR" "$TASKS_FILE"
+fi
+
+# Build Claude flags
+CLAUDE_FLAGS=""
+if [[ "$AUTO_ACCEPT" -eq 1 ]]; then
+    CLAUDE_FLAGS="--dangerously-skip-permissions"
+fi
+if [[ "$PRINT_MODE" -eq 1 ]]; then
+    CLAUDE_FLAGS="$CLAUDE_FLAGS --print"
+fi
+if [[ -n "$MODEL" ]]; then
+    CLAUDE_FLAGS="$CLAUDE_FLAGS --model $MODEL"
+fi
+
+echo "╭─────────────────────────────────────────────────────────╮"
+echo "│  Claude Parallel v2.0 - Spawning $TASK_COUNT sessions"
+echo "╰─────────────────────────────────────────────────────────╯"
+if [[ "$AUTO_ACCEPT" -eq 1 ]]; then
+    echo "  Mode: AUTO-ACCEPT (--dangerously-skip-permissions)"
+fi
+if [[ "$PRINT_MODE" -eq 1 ]]; then
+    echo "  Mode: NON-INTERACTIVE (--print)"
+fi
+echo ""
+
+SESSION_ID=$(date +%s)
+SESSION_NAME="claude-parallel-$SESSION_ID"
+PROJECT_ROOT=$(pwd)
+
+# Create PERSISTENT temp directory (NOT deleted on exit!)
+# This allows debugging and the wrapper scripts to persist
+TEMP_DIR="/tmp/claude-parallel-$SESSION_ID"
+mkdir -p "$TEMP_DIR"
+
+# Generate wrapper scripts for each task
+for ((i=0; i<TASK_COUNT; i++)); do
+    TASK=$(echo "$TASKS_ARRAY" | jq ".[$i]")
+    NAME=$(echo "$TASK" | jq -r '.name // "task-'$i'"')
+    PROMPT=$(echo "$TASK" | jq -r '.prompt')
+    DIR=$(echo "$TASK" | jq -r '.dir // "."')
+    CONTEXT_FILES=$(echo "$TASK" | jq -r '.context_files // [] | .[]' 2>/dev/null || echo "")
+    TASK_SWARM=$(echo "$TASK" | jq -c '.swarm // {}')
+    TASK_BROADCAST_TYPES=$(echo "$TASK_SWARM" | jq -r '.broadcast_patterns // [] | join(",")')
+    TASK_LISTEN_TYPES=$(echo "$TASK_SWARM" | jq -r '.listen_patterns // [] | join(",")')
+    TASK_FEATURES_JSON=$(echo "$TASK" | jq -c '.features // {}')
+
+    # Resolve directory
+    if [[ "$DIR" != /* ]]; then
+        DIR="$PROJECT_ROOT/$DIR"
+    fi
+
+    # Build the full prompt with context
+    FULL_PROMPT="$PROMPT"
+
+    # Append context files content if specified
+    if [[ -n "$CONTEXT_FILES" ]]; then
+        FULL_PROMPT="$FULL_PROMPT
+
+---
+## Context Files
+"
+        while IFS= read -r ctx_file; do
+            # Resolve context file path
+            if [[ "$ctx_file" != /* ]]; then
+                ctx_file="$PROJECT_ROOT/$ctx_file"
+            fi
+            if [[ -n "$ctx_file" && -f "$ctx_file" ]]; then
+                FULL_PROMPT="$FULL_PROMPT
+### $(basename "$ctx_file")
+\`\`\`
+$(cat "$ctx_file")
+\`\`\`
+"
+            else
+                echo "  Warning: Context file not found: $ctx_file" >&2
+            fi
+        done <<< "$CONTEXT_FILES"
+    fi
+
+    # Write prompt to file (for reference/debugging)
+    echo "$FULL_PROMPT" > "$TEMP_DIR/prompt-$i.txt"
+
+    # Create a wrapper script that uses heredoc to pass the prompt
+    # This avoids ALL escaping issues and preserves the prompt exactly
+    cat > "$TEMP_DIR/run-$i.sh" << 'WRAPPER_HEADER'
+#!/bin/bash
+set -e
+WRAPPER_HEADER
+
+    # Add the variable assignments
+    cat >> "$TEMP_DIR/run-$i.sh" << WRAPPER_VARS
+WORK_DIR="$DIR"
+CLAUDE_FLAGS="$CLAUDE_FLAGS"
+TASK_NAME="$NAME"
+SWARM_ENABLED="${SWARM_ENABLED:-0}"
+SWARM_SESSION="${SWARM_SESSION:-}"
+SWARM_AGENT_ID="agent-$i"
+SWARM_HEARTBEAT_INTERVAL="${SWARM_HEARTBEAT_INTERVAL:-30}"
+SWARM_PATTERN_SHARING="${SWARM_PATTERN_SHARING:-true}"
+SWARM_TASK_BROADCAST_TYPES="${TASK_BROADCAST_TYPES}"
+SWARM_TASK_LISTEN_TYPES="${TASK_LISTEN_TYPES}"
+SWARM_WRAPPER_PATH="${SWARM_WRAPPER:-$HOME/meta-automation/agent-scripts/agent-wrapper.sh}"
+SWARM_TASKS_FILE="${TASKS_FILE:-}"
+META_AUTOMATION_HOME="${META_AUTOMATION_HOME:-$HOME/meta-automation}"
+SWARM_FEATURES_JSON='${SWARM_FEATURES_JSON}'
+SWARM_TASK_FEATURES_JSON='${TASK_FEATURES_JSON}'
+SWARM_OUTPUT_DIR='${SWARM_OUTPUT_DIR}'
+WRAPPER_VARS
+
+    # Add the heredoc-based prompt passing
+    # Using a unique delimiter that won't appear in prompts
+    cat >> "$TEMP_DIR/run-$i.sh" << 'WRAPPER_BODY'
+
+cd "$WORK_DIR"
+export CLAUDE_ALLOWED_DIR="$WORK_DIR"
+
+# Read the prompt from the prompt file (preserves all formatting)
+PROMPT_FILE="$(dirname "$0")/prompt-${0##*-}"
+PROMPT_FILE="${PROMPT_FILE%.sh}.txt"
+
+echo "╭────────────────────────────────────────────────────╮"
+echo "│  Task: $TASK_NAME"
+echo "│  Dir:  $WORK_DIR"
+echo "╰────────────────────────────────────────────────────╯"
+echo ""
+
+# Swarm wrapper mode
+if [[ "$SWARM_ENABLED" == "1" && -x "$SWARM_WRAPPER_PATH" ]]; then
+    SWARM_PROMPT_FILE="$PROMPT_FILE" \
+    SWARM_TASK_NAME="$TASK_NAME" \
+    SWARM_TASK_DIR="$WORK_DIR" \
+    SWARM_AGENT_ID="$SWARM_AGENT_ID" \
+    SWARM_HEARTBEAT_INTERVAL="$SWARM_HEARTBEAT_INTERVAL" \
+    SWARM_PATTERN_SHARING="$SWARM_PATTERN_SHARING" \
+    SWARM_TASK_BROADCAST_TYPES="$SWARM_TASK_BROADCAST_TYPES" \
+    SWARM_TASK_LISTEN_TYPES="$SWARM_TASK_LISTEN_TYPES" \
+    SWARM_TASKS_FILE="$SWARM_TASKS_FILE" \
+    SWARM_FEATURES_JSON="$SWARM_FEATURES_JSON" \
+    SWARM_TASK_FEATURES_JSON="$SWARM_TASK_FEATURES_JSON" \
+    SWARM_OUTPUT_DIR="$SWARM_OUTPUT_DIR" \
+    META_AUTOMATION_HOME="$META_AUTOMATION_HOME" \
+    CLAUDE_FLAGS="$CLAUDE_FLAGS" \
+    "$SWARM_WRAPPER_PATH"
+    exit $?
+fi
+
+# Run Claude with the prompt
+# For autonomous mode (--dangerously-skip-permissions), we use --print mode
+# which is designed for non-interactive/piped usage
+if [[ "$CLAUDE_FLAGS" == *"--dangerously-skip-permissions"* ]]; then
+    # Autonomous mode: use --print for non-interactive execution
+    # This works with piped input and outputs to stdout
+    claude $CLAUDE_FLAGS --print < "$PROMPT_FILE"
+else
+    # Interactive mode: use script to create pseudo-TTY
+    # This preserves the interactive UI while allowing file-based input
+    if command -v script &> /dev/null; then
+        script -q /dev/null bash -c "claude $CLAUDE_FLAGS < \"$PROMPT_FILE\""
+    else
+        # Fallback: pass prompt as argument (may truncate very long prompts)
+        claude $CLAUDE_FLAGS "$(cat "$PROMPT_FILE")"
+    fi
+fi
+
+echo ""
+echo "╭────────────────────────────────────────────────────╮"
+echo "│  Task Complete: $TASK_NAME"
+echo "╰────────────────────────────────────────────────────╯"
+WRAPPER_BODY
+
+    chmod +x "$TEMP_DIR/run-$i.sh"
+
+    echo "  [$i] $NAME"
+    echo "      Dir: $DIR"
+    echo "      Prompt: ${PROMPT:0:60}..."
+    echo "      Script: $TEMP_DIR/run-$i.sh"
+    echo ""
+done
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "═══════════════════════════════════════════════════════"
+    echo "[DRY RUN] Would create $TASK_COUNT windows in session: $SESSION_NAME"
+    echo ""
+    echo "Generated files in: $TEMP_DIR"
+    ls -la "$TEMP_DIR"
+    echo ""
+    echo "Preview prompt 0:"
+    echo "────────────────"
+    head -30 "$TEMP_DIR/prompt-0.txt"
+    if [[ $(wc -l < "$TEMP_DIR/prompt-0.txt") -gt 30 ]]; then
+        echo "... ($(wc -l < "$TEMP_DIR/prompt-0.txt") lines total)"
+    fi
+    echo ""
+    echo "Preview wrapper script 0:"
+    echo "────────────────"
+    cat "$TEMP_DIR/run-0.sh"
+    exit 0
+fi
+
+# ═══════════════════════════════════════════════════════════════
+# TMUX MODE
+# ═══════════════════════════════════════════════════════════════
+if [[ "$MODE" == "tmux" ]]; then
+    if ! command -v tmux &> /dev/null; then
+        echo "Error: tmux not found. Install with: brew install tmux" >&2
+        exit 1
+    fi
+
+    # Create new tmux session with first window
+    FIRST_NAME=$(echo "$TASKS_ARRAY" | jq -r '.[0].name // "task-0"')
+    FIRST_DIR=$(echo "$TASKS_ARRAY" | jq -r '.[0].dir // "."')
+    if [[ "$FIRST_DIR" != /* ]]; then
+        FIRST_DIR="$PROJECT_ROOT/$FIRST_DIR"
+    fi
+
+    tmux new-session -d -s "$SESSION_NAME" -n "$FIRST_NAME" -c "$FIRST_DIR"
+
+    # Run first task via wrapper script
+    tmux send-keys -t "$SESSION_NAME:$FIRST_NAME" "$TEMP_DIR/run-0.sh" Enter
+
+    # Create remaining windows
+    for ((i=1; i<TASK_COUNT; i++)); do
+        TASK=$(echo "$TASKS_ARRAY" | jq ".[$i]")
+        NAME=$(echo "$TASK" | jq -r '.name // "task-'$i'"')
+        DIR=$(echo "$TASK" | jq -r '.dir // "."')
+
+        if [[ "$DIR" != /* ]]; then
+            DIR="$PROJECT_ROOT/$DIR"
+        fi
+
+        tmux new-window -t "$SESSION_NAME" -n "$NAME" -c "$DIR"
+        tmux send-keys -t "$SESSION_NAME:$NAME" "$TEMP_DIR/run-$i.sh" Enter
+    done
+
+    echo "═══════════════════════════════════════════════════════════"
+    echo "  tmux session created: $SESSION_NAME"
+    echo "  Temp files: $TEMP_DIR"
+    echo "═══════════════════════════════════════════════════════════"
+    echo ""
+    echo "  Commands:"
+    echo "    Attach:     tmux attach -t $SESSION_NAME"
+    echo "    Status:     claude-parallel --status $SESSION_NAME"
+    echo "    Kill:       claude-parallel --kill $SESSION_NAME"
+    echo "    List all:   claude-parallel --list"
+    echo ""
+    echo "  Inside tmux:"
+    echo "    Ctrl+B, n     → Next window"
+    echo "    Ctrl+B, p     → Previous window"
+    echo "    Ctrl+B, 0-9   → Jump to window"
+    echo "    Ctrl+B, d     → Detach (sessions keep running)"
+    echo ""
+
+    # Optionally auto-attach
+    if [[ -t 0 ]]; then
+        read -p "Attach to session now? [Y/n] " -n 1 -r
+        echo
+        if [[ ! $REPLY =~ ^[Nn]$ ]]; then
+            tmux attach -t "$SESSION_NAME"
+        fi
+    else
+        echo "Session running in background. Attach with:"
+        echo "  tmux attach -t $SESSION_NAME"
+    fi
+
+# ═══════════════════════════════════════════════════════════════
+# TERMINAL.APP MODE (Separate windows via AppleScript)
+# ═══════════════════════════════════════════════════════════════
+elif [[ "$MODE" == "terminal" ]]; then
+
+    for ((i=0; i<TASK_COUNT; i++)); do
+        TASK=$(echo "$TASKS_ARRAY" | jq ".[$i]")
+        NAME=$(echo "$TASK" | jq -r '.name // "task-'$i'"')
+        DIR=$(echo "$TASK" | jq -r '.dir // "."')
+
+        if [[ "$DIR" != /* ]]; then
+            DIR="$PROJECT_ROOT/$DIR"
+        fi
+
+        # Use AppleScript to open Terminal and run the wrapper script
+        osascript << EOF
+tell application "Terminal"
+    activate
+    set newTab to do script "$TEMP_DIR/run-$i.sh"
+    set custom title of front window to "$NAME"
+end tell
+EOF
+
+        # Small delay to prevent race conditions
+        sleep 0.5
+    done
+
+    echo "═══════════════════════════════════════════════════════════"
+    echo "  Opened $TASK_COUNT Terminal.app windows"
+    echo "  Temp files: $TEMP_DIR"
+    echo "═══════════════════════════════════════════════════════════"
+    echo ""
+    echo "  Note: Clean up temp files manually when done:"
+    echo "    rm -rf $TEMP_DIR"
+fi

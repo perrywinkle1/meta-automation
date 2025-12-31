@@ -1,0 +1,26 @@
+#!/bin/bash
+
+set -e
+
+SESSION="$1"
+TASKS_FILE="$2"
+
+if [[ -z "$SESSION" || -z "$TASKS_FILE" ]]; then
+    echo "Usage: swarm-spawn-runner <session> <tasks-file>" >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLAUDE_PARALLEL_BIN="${CLAUDE_PARALLEL_BIN:-$HOME/bin/claude-parallel}"
+
+if [[ ! -x "$CLAUDE_PARALLEL_BIN" ]]; then
+    echo "claude-parallel not found at $CLAUDE_PARALLEL_BIN" >&2
+    exit 1
+fi
+
+export SWARM_ENTRY=1
+export SWARM_ENABLED=1
+export SWARM_SESSION="$SESSION"
+export SWARM_TASKS_FILE="$TASKS_FILE"
+
+"$CLAUDE_PARALLEL_BIN" "$TASKS_FILE"

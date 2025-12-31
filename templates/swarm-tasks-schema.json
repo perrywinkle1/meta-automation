@@ -16,7 +16,28 @@
       "heartbeat_interval": 30,
       "stale_timeout": 120,
       "pattern_sharing": true,
-      "supervisor": true
+      "output_dir": "",
+      "supervisor": true,
+      "features": {
+        "deps_scheduler": false,
+        "data_store": false,
+        "dynamic_spawn": false,
+        "browser_mcp": false,
+        "browser_mcp_config": "",
+        "browser_mcp_command": "uvx",
+        "browser_mcp_args": ["browser-use[cli]", "--mcp"],
+        "browser_mcp_env": {},
+        "browser_mcp_strict": false,
+        "git_sync": false,
+        "git_add": true,
+        "git_commit": true,
+        "git_pull": true,
+        "git_push": true,
+        "git_pull_rebase": true,
+        "git_remote": "origin",
+        "git_branch": "",
+        "git_commit_message": "swarm: task"
+      }
     }
   },
   "tasks": [
@@ -38,6 +59,30 @@
         "can_parallelize": true,
         "broadcast_patterns": ["style", "import", "naming"],
         "listen_patterns": ["style", "import"]
+      },
+      "features": {
+        "deps_scheduler": false,
+        "data_store": false,
+        "dynamic_spawn": false,
+        "browser_mcp": false,
+        "orchestrator": false,
+        "browser_mcp_config": "",
+        "browser_mcp_command": "uvx",
+        "browser_mcp_args": ["browser-use[cli]", "--mcp"],
+        "browser_mcp_env": {},
+        "browser_mcp_strict": false,
+        "git_sync": false,
+        "git_add": true,
+        "git_commit": true,
+        "git_pull": true,
+        "git_push": true,
+        "git_pull_rebase": true,
+        "git_remote": "origin",
+        "git_branch": "",
+        "git_commit_message": "swarm: task",
+        "data_output_file": ".swarm-data.json",
+        "spawn_file": ".swarm-spawn.json",
+        "iterate_file": ".swarm-iterate.json"
       }
     }
   ],

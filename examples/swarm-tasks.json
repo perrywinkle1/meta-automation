@@ -7,7 +7,14 @@
       "redis_url": "redis://localhost:6379",
       "heartbeat_interval": 30,
       "stale_timeout": 120,
-      "pattern_sharing": true
+      "pattern_sharing": true,
+      "features": {
+        "browser_mcp_command": "bash",
+        "browser_mcp_args": [
+          "-lc",
+          "cd /Users/jakewinkler/clonetidewave/browser-use && uvx browser-use[cli] --mcp"
+        ]
+      }
     }
   },
   "tasks": [
@@ -17,8 +24,19 @@
       "dir": "/absolute/path/to/project",
       "context_files": [],
       "swarm": {
-        "broadcast_patterns": ["style"],
-        "listen_patterns": ["style"]
+        "broadcast_patterns": [
+          "style"
+        ],
+        "listen_patterns": [
+          "style"
+        ]
+      },
+      "features": {
+        "browser_mcp_command": "bash",
+        "browser_mcp_args": [
+          "-lc",
+          "cd /Users/jakewinkler/clonetidewave/browser-use && uvx browser-use[cli] --mcp"
+        ]
       }
     },
     {
@@ -27,8 +45,21 @@
       "dir": "/absolute/path/to/project",
       "context_files": [],
       "swarm": {
-        "broadcast_patterns": ["style", "naming"],
-        "listen_patterns": ["style", "naming"]
+        "broadcast_patterns": [
+          "style",
+          "naming"
+        ],
+        "listen_patterns": [
+          "style",
+          "naming"
+        ]
+      },
+      "features": {
+        "browser_mcp_command": "bash",
+        "browser_mcp_args": [
+          "-lc",
+          "cd /Users/jakewinkler/clonetidewave/browser-use && uvx browser-use[cli] --mcp"
+        ]
       }
     }
   ]

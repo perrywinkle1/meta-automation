@@ -2,11 +2,11 @@
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COORDINATOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
-source "$SCRIPT_DIR/../lib/logging.sh"
+source "$COORDINATOR_DIR/../lib/logging.sh"
 # shellcheck source=/dev/null
-source "$SCRIPT_DIR/../lib/swarm-state.sh"
+source "$COORDINATOR_DIR/../lib/swarm-state.sh"
 
 TASKS_FILE="${1:-.claude-parallel-tasks.json}"
 
@@ -29,9 +29,11 @@ TASKS_TYPE=$(jq -r 'type' "$TASKS_FILE")
 if [[ "$TASKS_TYPE" == "object" ]]; then
     SWARM_CONFIG=$(jq '.config.swarm // {}' "$TASKS_FILE")
     LOG_DIR=$(jq -r '.config.log_dir // ".claude-parallel-logs"' "$TASKS_FILE")
+    SWARM_FEATURES_JSON=$(jq -c '.config.swarm.features // {}' "$TASKS_FILE")
 else
     SWARM_CONFIG='{}'
     LOG_DIR=".claude-parallel-logs"
+    SWARM_FEATURES_JSON='{}'
 fi
 
 SWARM_ENABLED=$(echo "$SWARM_CONFIG" | jq -r '.enabled // true')
@@ -42,19 +44,25 @@ fi
 
 CONFIG_REDIS_URL=$(echo "$SWARM_CONFIG" | jq -r '.redis_url // ""')
 SWARM_REDIS_URL="${SWARM_REDIS_URL:-$CONFIG_REDIS_URL}"
+CONFIG_OUTPUT_DIR=$(echo "$SWARM_CONFIG" | jq -r '.output_dir // ""')
+SWARM_OUTPUT_DIR="${SWARM_OUTPUT_DIR:-$CONFIG_OUTPUT_DIR}"
 SWARM_HEARTBEAT_INTERVAL=$(echo "$SWARM_CONFIG" | jq -r '.heartbeat_interval // 30')
 STALE_TIMEOUT=$(echo "$SWARM_CONFIG" | jq -r '.stale_timeout // 120')
 SWARM_PATTERN_SHARING=$(echo "$SWARM_CONFIG" | jq -r '.pattern_sharing // true')
+SWARM_DYNAMIC_SPAWN=$(echo "$SWARM_FEATURES_JSON" | jq -r '.dynamic_spawn // false')
 
 SESSION="swarm-$(date +%s)"
 log_info "Starting swarm session: $SESSION"
 
 export SWARM_REDIS_URL
 export LOG_DIR
+export SWARM_FEATURES_JSON
+export SWARM_DYNAMIC_SPAWN
+export SWARM_OUTPUT_DIR
 
 init_swarm_state "$SESSION" "$TASKS_FILE"
 
-"$SCRIPT_DIR/swarm-supervisor" "$SESSION" "$STALE_TIMEOUT" &
+"$COORDINATOR_DIR/swarm-supervisor" "$SESSION" "$STALE_TIMEOUT" &
 SUPERVISOR_PID=$!
 log_info "Started supervisor (PID: $SUPERVISOR_PID)"
 
@@ -76,7 +84,7 @@ export SWARM_ENABLED="1"
 export SWARM_HEARTBEAT_INTERVAL
 export SWARM_PATTERN_SHARING
 export SWARM_REDIS_URL
-export SWARM_WRAPPER="$SCRIPT_DIR/../agent-scripts/agent-wrapper.sh"
+export SWARM_WRAPPER="$COORDINATOR_DIR/../agent-scripts/agent-wrapper.sh"
 export SWARM_ENTRY="1"
 
 "$CLAUDE_PARALLEL_BIN" "$TASKS_FILE"
