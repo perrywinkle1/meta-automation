@@ -63,6 +63,8 @@ Rules:
 - Update .swarm-memory.json every iteration with decisions, standards, and known issues.
 - Update .swarm-iterate.json every iteration with quality scores and a spawn payload.
 - If not done, re-spawn yourself as a task in the spawn payload.
+- Never set "stop": true unless you have created or modified the required deliverable files in this run and recorded the file paths + timestamps in .swarm-memory.json.
+- The first iteration must spawn at least one implementation task; do not claim completion based only on assumptions or prior memory.
 
 Quality checklist (score 0-5 each):
 - completeness

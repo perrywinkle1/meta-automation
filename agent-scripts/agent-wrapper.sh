@@ -16,6 +16,10 @@ fi
 if [[ -f "$META_AUTOMATION_HOME/lib/swarm-data.sh" ]]; then
     source "$META_AUTOMATION_HOME/lib/swarm-data.sh"
 fi
+# shellcheck source=/dev/null
+if [[ -f "$META_AUTOMATION_HOME/lib/error-classifier.sh" ]]; then
+    source "$META_AUTOMATION_HOME/lib/error-classifier.sh"
+fi
 
 SWARM_SESSION="${SWARM_SESSION:-}"
 SWARM_AGENT_ID="${SWARM_AGENT_ID:-}"
@@ -198,6 +202,22 @@ if [[ -n "$SWARM_TASKS_FILE" && -f "$SWARM_TASKS_FILE" ]]; then
         if [[ -z "$TASK_BUDGET_JSON" || "$TASK_BUDGET_JSON" == "null" ]]; then
             TASK_BUDGET_JSON=$(jq -c '.budget // empty' "$SWARM_TASKS_FILE")
         fi
+    fi
+fi
+
+if [[ -z "$TASK_BUDGET_JSON" || "$TASK_BUDGET_JSON" == "null" ]]; then
+    TASK_BUDGET_JSON="{}"
+else
+    if ! echo "$TASK_BUDGET_JSON" | jq -e 'type=="object"' >/dev/null 2>&1; then
+        FIXED_BUDGET_JSON="$(echo "$TASK_BUDGET_JSON" | sed 's/}*$//')"
+        FIXED_BUDGET_JSON="${FIXED_BUDGET_JSON}}"
+        if echo "$FIXED_BUDGET_JSON" | jq -e 'type=="object"' >/dev/null 2>&1; then
+            TASK_BUDGET_JSON="$FIXED_BUDGET_JSON"
+        else
+            TASK_BUDGET_JSON="{}"
+        fi
+    else
+        TASK_BUDGET_JSON=$(echo "$TASK_BUDGET_JSON" | jq -c '.' 2>/dev/null || echo "{}")
     fi
 fi
 
@@ -412,10 +432,14 @@ echo "$ENHANCED_PROMPT" > "$ENHANCED_PROMPT_FILE"
 
 OUTPUT_FILE="$(dirname "$SWARM_PROMPT_FILE")/output-${SWARM_AGENT_ID//[^a-zA-Z0-9_-]/_}.log"
 
+# Heartbeat with proper cleanup support
 (
+    trap 'exit 0' TERM INT
     while true; do
         report_heartbeat "$SWARM_SESSION" "$SWARM_AGENT_ID" "$SWARM_TASK_NAME" "running"
-        sleep "$SWARM_HEARTBEAT_INTERVAL"
+        # Use backgrounded sleep so trap can interrupt
+        sleep "$SWARM_HEARTBEAT_INTERVAL" &
+        wait $! 2>/dev/null || exit 0
     done
 ) &
 HEARTBEAT_PID=$!
@@ -439,7 +463,17 @@ if [[ ! -x "$HARNESS_BIN" ]]; then
     echo "swarm-harness not found at $HARNESS_BIN" >&2
     EXIT_CODE=1
 else
-    "$HARNESS_BIN" run \
+    HARNESS_ENV=()
+    if [[ "${SWARM_ALLOW_API_KEY:-false}" != "true" ]]; then
+        HARNESS_ENV=(env -u ANTHROPIC_API_KEY)
+    fi
+    HARNESS_LOG="$OUTPUT_DIR/.swarm-harness.log"
+    {
+        echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] harness_start"
+        echo "command: $HARNESS_BIN run --session $SWARM_SESSION --task $SWARM_TASK_NAME --dir $SWARM_TASK_DIR --prompt $ENHANCED_PROMPT_FILE --original-prompt $SWARM_PROMPT_FILE --capabilities $RESOLVED_CAPABILITIES_JSON --tools-allowlist $RESOLVED_TOOLS_ALLOWLIST_JSON --budget ${TASK_BUDGET_JSON:-{}} --capture-env $RESOLVED_CAPTURE_ENV_JSON --mcp-config $MCP_CONFIG_FILE --mcp-strict $MCP_STRICT --output-log $OUTPUT_FILE -- ${CLAUDE_CMD[*]}"
+    } >> "$HARNESS_LOG"
+    set +e
+    "${HARNESS_ENV[@]}" "$HARNESS_BIN" run \
         --session "$SWARM_SESSION" \
         --task "$SWARM_TASK_NAME" \
         --dir "$SWARM_TASK_DIR" \
@@ -452,11 +486,37 @@ else
         --mcp-config "$MCP_CONFIG_FILE" \
         --mcp-strict "$MCP_STRICT" \
         --output-log "$OUTPUT_FILE" \
-        -- "${CLAUDE_CMD[@]}"
+        -- "${CLAUDE_CMD[@]}" >> "$HARNESS_LOG" 2>&1
     EXIT_CODE=$?
+    set -e
+    echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] harness_exit code=$EXIT_CODE" >> "$HARNESS_LOG"
 fi
 
+# Stop heartbeat cleanly
 kill "$HEARTBEAT_PID" 2>/dev/null || true
+wait "$HEARTBEAT_PID" 2>/dev/null || true
+
+# Classify errors from output
+ERROR_CLASS="TASK_ERROR"
+if [[ -f "$OUTPUT_FILE" ]] && type classify_error &>/dev/null; then
+    OUTPUT_CONTENT=$(cat "$OUTPUT_FILE" 2>/dev/null || true)
+    ERROR_CLASS=$(classify_error "$OUTPUT_CONTENT")
+
+    if is_auth_error "$ERROR_CLASS"; then
+        RECOVERY_HINT=$(get_recovery_hint "$ERROR_CLASS")
+        echo "AUTH_FAILURE: $ERROR_CLASS - $RECOVERY_HINT" >&2
+
+        # Report auth failure to Redis for supervisor
+        swarm_redis RPUSH "swarm:${SWARM_SESSION}:auth_failures" \
+            "$(jq -n --arg agent "$SWARM_AGENT_ID" --arg task "$SWARM_TASK_NAME" \
+                     --arg error "$ERROR_CLASS" --arg hint "$RECOVERY_HINT" \
+                     '{agent: $agent, task: $task, error: $error, hint: $hint, ts: now}')" \
+            >/dev/null 2>&1 || true
+
+        # Use special exit code for auth failures (78 = EX_CONFIG)
+        EXIT_CODE=78
+    fi
+fi
 
 if [[ $EXIT_CODE -eq 0 ]]; then
     complete_task "$SWARM_SESSION" "$SWARM_TASK_NAME" "$SWARM_AGENT_ID"

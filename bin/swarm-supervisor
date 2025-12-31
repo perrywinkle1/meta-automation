@@ -8,6 +8,7 @@ SWARM_DYNAMIC_SPAWN="${SWARM_DYNAMIC_SPAWN:-0}"
 SWARM_EVENT_WATCH_DIR="${SWARM_EVENT_WATCH_DIR:-${SWARM_OUTPUT_DIR:-}}"
 
 SUPERVISOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PREFLIGHT_BIN="$SUPERVISOR_DIR/claude-preflight"
 # shellcheck source=/dev/null
 source "$SUPERVISOR_DIR/../lib/logging.sh"
 # shellcheck source=/dev/null
@@ -30,8 +31,56 @@ file_mtime() {
     fi
 }
 
+check_auth_failures() {
+    local session="$1"
+    local auth_failures
+    auth_failures=$(swarm_redis LLEN "swarm:${session}:auth_failures" 2>/dev/null || echo "0")
+
+    if [[ "$auth_failures" -gt 0 ]]; then
+        log_error "WARNING: $auth_failures auth failure(s) detected"
+
+        # Get the most recent failure
+        local latest
+        latest=$(swarm_redis LINDEX "swarm:${session}:auth_failures" -1 2>/dev/null || true)
+        local hint
+        hint=$(echo "$latest" | jq -r '.hint // "Run: claude /login"' 2>/dev/null || echo "Run: claude /login")
+
+        log_error "SWARM_PAUSED: Authentication failure. $hint"
+
+        # Set pause flag
+        swarm_redis SET "swarm:${session}:paused" "auth_failure" >/dev/null 2>&1 || true
+
+        return 1
+    fi
+    return 0
+}
+
+wait_for_auth_restore() {
+    local session="$1"
+    log_info "Swarm paused. Waiting for auth to be restored..."
+    log_info "Run 'claude /login' in another terminal, then the swarm will resume."
+
+    while [[ $(swarm_redis GET "swarm:${session}:paused" 2>/dev/null || true) == "auth_failure" ]]; do
+        sleep 10
+        # Check if auth is now valid
+        if [[ -x "$PREFLIGHT_BIN" ]] && "$PREFLIGHT_BIN" --quiet 2>/dev/null; then
+            swarm_redis DEL "swarm:${session}:paused" >/dev/null 2>&1 || true
+            swarm_redis DEL "swarm:${session}:auth_failures" >/dev/null 2>&1 || true
+            log_info "Auth restored. Resuming swarm."
+            return 0
+        fi
+    done
+    return 0
+}
+
 while true; do
     check_stale_agents "$SESSION" "$STALE_TIMEOUT"
+
+    # Check for auth failures and pause if needed
+    if ! check_auth_failures "$SESSION"; then
+        wait_for_auth_restore "$SESSION"
+        continue  # Re-check everything after auth restore
+    fi
 
     if [[ -n "$SWARM_EVENT_WATCH_DIR" ]]; then
         ITERATE_FILE="$SWARM_EVENT_WATCH_DIR/.swarm-iterate.json"
@@ -110,6 +159,9 @@ while true; do
             fi
         fi
         log_info "All tasks complete, supervisor exiting"
+        # Clean up auth-related keys
+        swarm_redis DEL "swarm:${SESSION}:auth_failures" >/dev/null 2>&1 || true
+        swarm_redis DEL "swarm:${SESSION}:paused" >/dev/null 2>&1 || true
         swarm_redis SET "swarm:${SESSION}:complete" "true"
         exit 0
     fi

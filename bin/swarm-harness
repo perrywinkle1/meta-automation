@@ -100,6 +100,23 @@ log_tool_call() {
     fi
 }
 
+# Get the appropriate timeout command (GNU timeout on Linux, gtimeout on macOS)
+get_timeout_cmd() {
+    if command -v timeout &>/dev/null; then
+        # Check if it's GNU timeout (supports --signal)
+        if timeout --help 2>&1 | grep -q -- '--signal'; then
+            echo "timeout"
+            return 0
+        fi
+    fi
+    if command -v gtimeout &>/dev/null; then
+        echo "gtimeout"
+        return 0
+    fi
+    echo ""
+    return 1
+}
+
 write_env_capture() {
     local capture_json="$1"
     local output_file="$2"
@@ -126,18 +143,45 @@ run_command() {
     local output_log="$2"
     local stdout_log="$3"
     local stderr_log="$4"
-    shift 4
+    local timeout_sec="$5"   # Timeout in seconds (0 = no timeout)
+    local timeout_cmd="$6"   # Timeout command to use (timeout or gtimeout)
+    shift 6
     local cmd=("$@")
     local exit_code=0
+
+    # Build timeout wrapper if needed
+    local timeout_wrapper=()
+    if [[ "$timeout_sec" -gt 0 && -n "$timeout_cmd" ]]; then
+        timeout_wrapper=("$timeout_cmd" --signal=TERM --kill-after=30 "$timeout_sec")
+    fi
 
     if [[ -n "$CLAUDE_FLAGS" && "$CLAUDE_FLAGS" == *"--dangerously-skip-permissions"* ]]; then
         if [[ " ${cmd[*]} " != *" --print "* ]]; then
             cmd+=(--print)
         fi
-        "${cmd[@]}" < "$prompt_file" \
-            > >(tee "$stdout_log" "$output_log") \
-            2> >(tee "$stderr_log" >&2)
-        exit_code=${PIPESTATUS[0]}
+        if command -v script &> /dev/null; then
+            local cmd_str
+            cmd_str=$(printf '%q ' "${cmd[@]}")
+            if [[ ${#timeout_wrapper[@]} -gt 0 ]]; then
+                local timeout_str
+                timeout_str=$(printf '%q ' "${timeout_wrapper[@]}")
+                "${timeout_wrapper[@]}" script -q /dev/null bash -c "$cmd_str < \"$prompt_file\"" > "$stdout_log" 2> "$stderr_log"
+                exit_code=$?
+            else
+                script -q /dev/null bash -c "$cmd_str < \"$prompt_file\"" > "$stdout_log" 2> "$stderr_log"
+                exit_code=$?
+            fi
+        else
+            if [[ ${#timeout_wrapper[@]} -gt 0 ]]; then
+                "${timeout_wrapper[@]}" "${cmd[@]}" < "$prompt_file" > "$stdout_log" 2> "$stderr_log"
+                exit_code=$?
+            else
+                "${cmd[@]}" < "$prompt_file" > "$stdout_log" 2> "$stderr_log"
+                exit_code=$?
+            fi
+        fi
+        cat "$stdout_log" >> "$output_log"
+        cat "$stderr_log" >&2
         echo "$exit_code"
         return 0
     fi
@@ -145,17 +189,27 @@ run_command() {
     if command -v script &> /dev/null; then
         local cmd_str
         cmd_str=$(printf '%q ' "${cmd[@]}")
-        script -q /dev/null bash -c "$cmd_str < \"$prompt_file\"" | tee "$stdout_log" "$output_log"
-        exit_code=${PIPESTATUS[0]}
+        if [[ ${#timeout_wrapper[@]} -gt 0 ]]; then
+            "${timeout_wrapper[@]}" script -q /dev/null bash -c "$cmd_str < \"$prompt_file\"" | tee "$stdout_log" "$output_log"
+            exit_code=${PIPESTATUS[0]}
+        else
+            script -q /dev/null bash -c "$cmd_str < \"$prompt_file\"" | tee "$stdout_log" "$output_log"
+            exit_code=${PIPESTATUS[0]}
+        fi
         : > "$stderr_log"
         echo "$exit_code"
         return 0
     fi
 
-    "${cmd[@]}" < "$prompt_file" \
-        > >(tee "$stdout_log" "$output_log") \
-        2> >(tee "$stderr_log" >&2)
-    exit_code=${PIPESTATUS[0]}
+    if [[ ${#timeout_wrapper[@]} -gt 0 ]]; then
+        "${timeout_wrapper[@]}" "${cmd[@]}" < "$prompt_file" > "$stdout_log" 2> "$stderr_log"
+        exit_code=$?
+    else
+        "${cmd[@]}" < "$prompt_file" > "$stdout_log" 2> "$stderr_log"
+        exit_code=$?
+    fi
+    cat "$stdout_log" >> "$output_log"
+    cat "$stderr_log" >&2
     echo "$exit_code"
 }
 
@@ -207,7 +261,8 @@ if [[ "$command" == "replay" ]]; then
     TOOL_LOG="$RUN_DIR/tool_calls.jsonl"
     START_TS=$(date +%s)
     log_tool_call "$TOOL_LOG" "replay" "$*" "$START_TS" "" "started" ""
-    EXIT_CODE=$(run_command "$PROMPT_FILE" "$OUTPUT_LOG" "$STDOUT_LOG" "$STDERR_LOG" "$@")
+    # Replay mode doesn't use timeout (pass 0 and empty string)
+    EXIT_CODE=$(run_command "$PROMPT_FILE" "$OUTPUT_LOG" "$STDOUT_LOG" "$STDERR_LOG" "0" "" "$@")
     END_TS=$(date +%s)
     if [[ "$EXIT_CODE" -eq 0 ]]; then
         log_tool_call "$TOOL_LOG" "replay" "$*" "$START_TS" "$END_TS" "ok" ""
@@ -319,6 +374,32 @@ CAPABILITIES_JSON=$(json_normalize_object "$CAPABILITIES_JSON")
 TOOLS_ALLOWLIST_JSON=$(json_normalize_array "$TOOLS_ALLOWLIST_JSON")
 BUDGET_JSON=$(json_normalize_object "$BUDGET_JSON")
 CAPTURE_ENV_JSON=$(json_normalize_array "$CAPTURE_ENV_JSON")
+
+if ! echo "$BUDGET_JSON" | jq -e 'type=="object"' >/dev/null 2>&1; then
+    FIXED_BUDGET_JSON="$(echo "$BUDGET_JSON" | sed 's/}*$//')"
+    FIXED_BUDGET_JSON="${FIXED_BUDGET_JSON}}"
+    if echo "$FIXED_BUDGET_JSON" | jq -e 'type=="object"' >/dev/null 2>&1; then
+        BUDGET_JSON="$FIXED_BUDGET_JSON"
+    else
+        BUDGET_JSON="{}"
+    fi
+fi
+
+# Extract timeout from budget
+MAX_MINUTES=$(echo "$BUDGET_JSON" | jq -r '.max_minutes // 0')
+TIMEOUT_SECONDS=0
+if [[ "$MAX_MINUTES" =~ ^[0-9]+$ && "$MAX_MINUTES" -gt 0 ]]; then
+    TIMEOUT_SECONDS=$((MAX_MINUTES * 60))
+fi
+
+# Detect available timeout command
+TIMEOUT_CMD=$(get_timeout_cmd || true)
+
+# Warn if timeout requested but not available
+if [[ "$TIMEOUT_SECONDS" -gt 0 && -z "$TIMEOUT_CMD" ]]; then
+    echo "WARNING: max_minutes=$MAX_MINUTES specified but timeout command not available." >&2
+    echo "Install GNU coreutils for timeout enforcement (brew install coreutils on macOS)." >&2
+fi
 
 CAP_BROWSER=$(capability_allowed "$CAPABILITIES_JSON" "browser")
 CAP_MCP=$(capability_allowed "$CAPABILITIES_JSON" "mcp")
@@ -434,11 +515,20 @@ CMD_ARGS=$(printf '%q ' "$@")
 log_tool_call "$TOOL_LOG" "$CMD_NAME" "$CMD_ARGS" "$START_TS" "" "started" ""
 
 START_TIME=$(date +%s)
-EXIT_CODE=$(run_command "$PROMPT_FILE" "$OUTPUT_LOG" "$STDOUT_LOG" "$STDERR_LOG" "$@")
+EXIT_CODE=$(run_command "$PROMPT_FILE" "$OUTPUT_LOG" "$STDOUT_LOG" "$STDERR_LOG" "$TIMEOUT_SECONDS" "$TIMEOUT_CMD" "$@")
 END_TIME=$(date +%s)
 DURATION=$((END_TIME - START_TIME))
 
-if [[ "$EXIT_CODE" -eq 0 ]]; then
+# Track timeout info for result.json
+TIMEOUT_REASON=""
+
+if [[ "$EXIT_CODE" -eq 124 ]]; then
+    # Exit code 124 = timeout from GNU timeout command
+    STATUS="timeout"
+    TIMEOUT_REASON="exceeded ${MAX_MINUTES} minutes"
+    echo "BUDGET_TIMEOUT: Task exceeded max_minutes=$MAX_MINUTES" >&2
+    log_tool_call "$TOOL_LOG" "$CMD_NAME" "$CMD_ARGS" "$START_TS" "$END_TIME" "timeout" "exceeded $MAX_MINUTES minutes"
+elif [[ "$EXIT_CODE" -eq 0 ]]; then
     STATUS="complete"
     log_tool_call "$TOOL_LOG" "$CMD_NAME" "$CMD_ARGS" "$START_TS" "$END_TIME" "ok" ""
 else
@@ -446,14 +536,28 @@ else
     log_tool_call "$TOOL_LOG" "$CMD_NAME" "$CMD_ARGS" "$START_TS" "$END_TIME" "error" "exit $EXIT_CODE"
 fi
 
-jq -n \
-    --arg status "$STATUS" \
-    --argjson exit_code "$EXIT_CODE" \
-    --argjson duration_sec "$DURATION" \
-    --arg stdout_log "$STDOUT_LOG" \
-    --arg stderr_log "$STDERR_LOG" \
-    '{status: $status, exit_code: $exit_code, duration_sec: $duration_sec, outputs: {stdout: $stdout_log, stderr: $stderr_log}, errors: []}' \
-    > "$RESULT_FILE"
+# Build result.json with optional timeout info
+if [[ -n "$TIMEOUT_REASON" ]]; then
+    jq -n \
+        --arg status "$STATUS" \
+        --argjson exit_code "$EXIT_CODE" \
+        --argjson duration_sec "$DURATION" \
+        --arg stdout_log "$STDOUT_LOG" \
+        --arg stderr_log "$STDERR_LOG" \
+        --arg timeout_reason "$TIMEOUT_REASON" \
+        --argjson max_minutes "$MAX_MINUTES" \
+        '{status: $status, exit_code: $exit_code, duration_sec: $duration_sec, outputs: {stdout: $stdout_log, stderr: $stderr_log}, errors: [], timeout: {reason: $timeout_reason, max_minutes: $max_minutes}}' \
+        > "$RESULT_FILE"
+else
+    jq -n \
+        --arg status "$STATUS" \
+        --argjson exit_code "$EXIT_CODE" \
+        --argjson duration_sec "$DURATION" \
+        --arg stdout_log "$STDOUT_LOG" \
+        --arg stderr_log "$STDERR_LOG" \
+        '{status: $status, exit_code: $exit_code, duration_sec: $duration_sec, outputs: {stdout: $stdout_log, stderr: $stderr_log}, errors: []}' \
+        > "$RESULT_FILE"
+fi
 
 if [[ "$CAP_GIT" != "true" && -n "$GIT_STATUS" ]]; then
     :
