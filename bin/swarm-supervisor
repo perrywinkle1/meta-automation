@@ -13,6 +13,10 @@ PREFLIGHT_BIN="$SUPERVISOR_DIR/claude-preflight"
 source "$SUPERVISOR_DIR/../lib/logging.sh"
 # shellcheck source=/dev/null
 source "$SUPERVISOR_DIR/../lib/swarm-state.sh"
+# shellcheck source=/dev/null
+if [[ -f "$SUPERVISOR_DIR/../lib/planner.sh" ]]; then
+    source "$SUPERVISOR_DIR/../lib/planner.sh"
+fi
 
 IDLE_CYCLES=0
 ITERATE_MTIME=0
@@ -108,6 +112,14 @@ while true; do
     if [[ "$SWARM_DYNAMIC_SPAWN" == "1" ]]; then
         SPAWN_PAYLOAD=$(swarm_redis --raw LPOP "swarm:${SESSION}:spawn" || true)
         if [[ -n "$SPAWN_PAYLOAD" ]]; then
+            # Run through planning layer if enabled
+            if [[ "${SWARM_FEATURE_PLANNING:-0}" == "1" ]] && type plan_before_spawn >/dev/null 2>&1; then
+                PLANNER_LOG="${SWARM_OUTPUT_DIR:-.}/.planner.log"
+                export PLANNER_LOG
+                log_info "Running planning layer on spawn payload..."
+                SPAWN_PAYLOAD=$(plan_before_spawn "$SPAWN_PAYLOAD" "$SESSION")
+            fi
+
             SPAWN_FILE="/tmp/swarm-spawn-${SESSION}-$$.json"
             echo "$SPAWN_PAYLOAD" > "$SPAWN_FILE"
 

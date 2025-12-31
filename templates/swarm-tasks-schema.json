@@ -19,6 +19,7 @@
       "output_dir": "",
       "supervisor": true,
       "features": {
+        "quality_gates": true,
         "deps_scheduler": false,
         "data_store": false,
         "dynamic_spawn": false,
@@ -77,7 +78,10 @@
       "timeout_minutes": 30,
       "validation": {
         "files_must_exist": ["src/example.py"],
-        "command": "python -c 'import example'"
+        "command": "python -c 'import example'",
+        "lint": "ruff check src/",
+        "test": "pytest tests/ -v",
+        "min_quality_score": 3
       },
       "exports": ["src/*.py"],
       "capabilities": {
@@ -98,6 +102,7 @@
         "listen_patterns": ["style", "import"]
       },
       "features": {
+        "quality_gates": true,
         "deps_scheduler": false,
         "data_store": false,
         "dynamic_spawn": false,

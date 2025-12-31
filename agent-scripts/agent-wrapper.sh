@@ -21,6 +21,33 @@ if [[ -f "$META_AUTOMATION_HOME/lib/error-classifier.sh" ]]; then
     source "$META_AUTOMATION_HOME/lib/error-classifier.sh"
 fi
 
+# Source central feature flags (defines SWARM_AUTONOMY_MODE, SWARM_FEATURE_* defaults)
+# shellcheck source=/dev/null
+if [[ -f "$META_AUTOMATION_HOME/lib/swarm-features.sh" ]]; then
+    source "$META_AUTOMATION_HOME/lib/swarm-features.sh"
+fi
+
+# Source semantic memory if enabled (must come after swarm-features.sh)
+# shellcheck source=/dev/null
+if [[ "${SWARM_FEATURE_SEMANTIC_MEMORY:-0}" == "1" && -f "$META_AUTOMATION_HOME/lib/semantic-memory.sh" ]]; then
+    source "$META_AUTOMATION_HOME/lib/semantic-memory.sh"
+    if type init_semantic_memory &>/dev/null; then
+        init_semantic_memory 2>/dev/null || true
+    fi
+fi
+
+# Source quality gate library if enabled
+# shellcheck source=/dev/null
+if [[ "${SWARM_FEATURE_QUALITY_GATES:-1}" == "1" && -f "$META_AUTOMATION_HOME/lib/quality-gate.sh" ]]; then
+    source "$META_AUTOMATION_HOME/lib/quality-gate.sh"
+fi
+
+# Source planning layer if enabled
+# shellcheck source=/dev/null
+if [[ "${SWARM_FEATURE_PLANNING:-0}" == "1" && -f "$META_AUTOMATION_HOME/lib/planner.sh" ]]; then
+    source "$META_AUTOMATION_HOME/lib/planner.sh"
+fi
+
 SWARM_SESSION="${SWARM_SESSION:-}"
 SWARM_AGENT_ID="${SWARM_AGENT_ID:-}"
 SWARM_TASK_NAME="${SWARM_TASK_NAME:-}"
@@ -331,6 +358,31 @@ if [[ -n "$RESOLVED_TOOLS_ALLOWLIST_JSON" && "$RESOLVED_TOOLS_ALLOWLIST_JSON" !=
     fi
 fi
 
+# Autonomy Rules Injection
+AUTONOMY_MODE="${SWARM_AUTONOMY_MODE:-permissive}"
+if [[ "$AUTONOMY_MODE" != "strict" ]]; then
+    ENHANCED_PROMPT+="
+
+---
+## Autonomy Rules
+
+1. **Missing tools**: If a command fails because a tool isn't installed,
+   install it via \`brew install X\` or \`npm install -g X\` and retry.
+
+2. **Creative problem-solving**: If your primary approach is blocked,
+   find an alternative. Examples:
+   - No ffmpeg? Use browser screenshots instead
+   - No API access? Scrape the web version
+   - No direct file? Download via curl/wget
+
+3. **Capability expansion**: You can install what you need.
+   Your goal is task completion, not staying within arbitrary limits.
+
+4. **Never give up**: Exhaust all options before reporting failure.
+   Try at least 3 different approaches before declaring a task impossible.
+"
+fi
+
 if [[ -n "$TASK_REASON" || -n "$TASK_PRIORITY" || -n "$TASK_BUDGET_JSON" ]]; then
     ENHANCED_PROMPT+="\n\n---\n## Spawn Context\n"
     if [[ -n "$TASK_REASON" && "$TASK_REASON" != "null" ]]; then
@@ -426,6 +478,20 @@ fi
 
 if [[ -n "$PATTERNS" ]]; then
     ENHANCED_PROMPT+="\n\n---\n## Patterns Discovered by Other Agents\nFollow these patterns for consistency:\n$PATTERNS\n"
+fi
+
+# Semantic memory pattern injection (complements Redis-based pattern sharing)
+if [[ "${SWARM_FEATURE_SEMANTIC_MEMORY:-0}" == "1" ]] && type get_relevant_patterns &>/dev/null; then
+    SEMANTIC_PATTERNS=$(get_relevant_patterns "$ORIGINAL_PROMPT" "$TASK_TYPE" 2>/dev/null || true)
+    if [[ -n "$SEMANTIC_PATTERNS" && "$SEMANTIC_PATTERNS" != "No relevant patterns found" && "$SEMANTIC_PATTERNS" != "Semantic memory disabled" ]]; then
+        ENHANCED_PROMPT+="
+
+---
+## Relevant Patterns (Semantic Match)
+
+$SEMANTIC_PATTERNS
+"
+    fi
 fi
 
 echo "$ENHANCED_PROMPT" > "$ENHANCED_PROMPT_FILE"
@@ -601,6 +667,13 @@ if [[ $EXIT_CODE -eq 0 ]]; then
             pattern_text=$(echo "$pattern_json" | jq -r '.pattern')
             pattern_file=$(echo "$pattern_json" | jq -r '.file')
             broadcast_pattern "$SWARM_SESSION" "$SWARM_AGENT_ID" "$pattern_type" "$pattern_text" "$pattern_file"
+
+            # Store patterns in semantic memory for similarity search
+            if [[ "${SWARM_FEATURE_SEMANTIC_MEMORY:-0}" == "1" ]] && type store_pattern_embedding &>/dev/null; then
+                if [[ -n "$pattern_text" ]]; then
+                    store_pattern_embedding "$pattern_type" "$pattern_text" "${SWARM_TASK_NAME:-unknown}" "${SWARM_SESSION:-unknown}" 2>/dev/null || true
+                fi
+            fi
         done
     fi
 else
