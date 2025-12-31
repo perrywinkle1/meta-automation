@@ -5,7 +5,7 @@ set -e
 usage() {
     cat <<'USAGE'
 Usage:
-  jarvis "<task>" [--dir <path>] [--budget-tokens <n>] [--budget-minutes <n>] [--budget-tasks <n>]
+  jarvis "<task>" [--dir <path>] [--budget-tokens <n>] [--budget-minutes <n>] [--budget-tasks <n>] [--non-interactive]
 
 Defaults:
   --dir: current directory
@@ -20,6 +20,7 @@ TARGET_DIR=""
 BUDGET_TOKENS=18000
 BUDGET_MINUTES=20
 BUDGET_TASKS=2
+NON_INTERACTIVE=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -38,6 +39,10 @@ while [[ $# -gt 0 ]]; do
         --budget-tasks)
             BUDGET_TASKS="$2"
             shift 2
+            ;;
+        --non-interactive)
+            NON_INTERACTIVE=1
+            shift
             ;;
         --help|-h)
             usage
@@ -64,6 +69,20 @@ if [[ -z "$TARGET_DIR" ]]; then
 fi
 
 JARVIS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Pre-flight auth check
+PREFLIGHT_BIN="$JARVIS_DIR/claude-preflight"
+
+if [[ -x "$PREFLIGHT_BIN" ]]; then
+    echo "Validating Claude API credentials..."
+    if ! "$PREFLIGHT_BIN" --timeout 15; then
+        echo "ERROR: Claude API authentication failed." >&2
+        echo "Please run: claude /login" >&2
+        exit 1
+    fi
+    echo "Credentials valid."
+fi
+
 ORCHESTRATOR_BIN="$JARVIS_DIR/jarvis-orchestrator"
 SWARM_COORDINATOR="$JARVIS_DIR/swarm-coordinator"
 
@@ -81,6 +100,8 @@ if ! command -v jq &> /dev/null; then
     echo "jq not found. Install jq to use jarvis." >&2
     exit 1
 fi
+
+mkdir -p "$TARGET_DIR"
 
 PROMPT=$("$ORCHESTRATOR_BIN" --task "$TASK" --dir "$TARGET_DIR")
 
@@ -126,5 +147,8 @@ jq -n \
     }' > "$TASKS_FILE"
 
 export SWARM_EVENT_WATCH_DIR="$TARGET_DIR"
+if [[ "$NON_INTERACTIVE" == "1" ]]; then
+    export CLAUDE_FLAGS="--dangerously-skip-permissions"
+fi
 
 "$SWARM_COORDINATOR" "$TASKS_FILE"

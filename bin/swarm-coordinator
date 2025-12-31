@@ -25,6 +25,15 @@ if ! command -v jq &> /dev/null; then
     exit 1
 fi
 
+# Pre-flight auth check
+PREFLIGHT_BIN="$COORDINATOR_DIR/claude-preflight"
+if [[ -x "$PREFLIGHT_BIN" ]]; then
+    if ! "$PREFLIGHT_BIN" --timeout 15 --quiet; then
+        log_error "Claude API authentication invalid. Run: claude /login"
+        exit 1
+    fi
+fi
+
 TASKS_TYPE=$(jq -r 'type' "$TASKS_FILE")
 if [[ "$TASKS_TYPE" == "object" ]]; then
     SWARM_CONFIG=$(jq '.config.swarm // {}' "$TASKS_FILE")

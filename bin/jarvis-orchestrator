@@ -56,13 +56,17 @@ Files you must read/write:
 - $TARGET_DIR/runs/ (read past results and failures)
 
 Rules:
-- Capabilities are deny-by-default. Only grant browser/mcp/git when necessary.
+- Capabilities are permissive-by-default. Agents can install tools and expand capabilities as needed.
+- Only restrict capabilities if there's a specific security concern.
+- Agents should try at least 3 approaches before declaring failure.
 - Use minimal scopes and budgets per task. Prefer small, focused tasks.
 - For MCP tasks, set tools.allowlist and enable browser/mcp explicitly.
 - Always include fs_allowlist for tasks to limit file access.
 - Update .swarm-memory.json every iteration with decisions, standards, and known issues.
 - Update .swarm-iterate.json every iteration with quality scores and a spawn payload.
 - If not done, re-spawn yourself as a task in the spawn payload.
+- Never set "stop": true unless you have created or modified the required deliverable files in this run and recorded the file paths + timestamps in .swarm-memory.json.
+- The first iteration must spawn at least one implementation task; do not claim completion based only on assumptions or prior memory.
 
 Quality checklist (score 0-5 each):
 - completeness
