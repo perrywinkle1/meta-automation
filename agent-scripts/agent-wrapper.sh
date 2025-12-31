@@ -16,6 +16,37 @@ fi
 if [[ -f "$META_AUTOMATION_HOME/lib/swarm-data.sh" ]]; then
     source "$META_AUTOMATION_HOME/lib/swarm-data.sh"
 fi
+# shellcheck source=/dev/null
+if [[ -f "$META_AUTOMATION_HOME/lib/error-classifier.sh" ]]; then
+    source "$META_AUTOMATION_HOME/lib/error-classifier.sh"
+fi
+
+# Source central feature flags (defines SWARM_AUTONOMY_MODE, SWARM_FEATURE_* defaults)
+# shellcheck source=/dev/null
+if [[ -f "$META_AUTOMATION_HOME/lib/swarm-features.sh" ]]; then
+    source "$META_AUTOMATION_HOME/lib/swarm-features.sh"
+fi
+
+# Source semantic memory if enabled (must come after swarm-features.sh)
+# shellcheck source=/dev/null
+if [[ "${SWARM_FEATURE_SEMANTIC_MEMORY:-0}" == "1" && -f "$META_AUTOMATION_HOME/lib/semantic-memory.sh" ]]; then
+    source "$META_AUTOMATION_HOME/lib/semantic-memory.sh"
+    if type init_semantic_memory &>/dev/null; then
+        init_semantic_memory 2>/dev/null || true
+    fi
+fi
+
+# Source quality gate library if enabled
+# shellcheck source=/dev/null
+if [[ "${SWARM_FEATURE_QUALITY_GATES:-1}" == "1" && -f "$META_AUTOMATION_HOME/lib/quality-gate.sh" ]]; then
+    source "$META_AUTOMATION_HOME/lib/quality-gate.sh"
+fi
+
+# Source planning layer if enabled
+# shellcheck source=/dev/null
+if [[ "${SWARM_FEATURE_PLANNING:-0}" == "1" && -f "$META_AUTOMATION_HOME/lib/planner.sh" ]]; then
+    source "$META_AUTOMATION_HOME/lib/planner.sh"
+fi
 
 SWARM_SESSION="${SWARM_SESSION:-}"
 SWARM_AGENT_ID="${SWARM_AGENT_ID:-}"
@@ -201,6 +232,22 @@ if [[ -n "$SWARM_TASKS_FILE" && -f "$SWARM_TASKS_FILE" ]]; then
     fi
 fi
 
+if [[ -z "$TASK_BUDGET_JSON" || "$TASK_BUDGET_JSON" == "null" ]]; then
+    TASK_BUDGET_JSON="{}"
+else
+    if ! echo "$TASK_BUDGET_JSON" | jq -e 'type=="object"' >/dev/null 2>&1; then
+        FIXED_BUDGET_JSON="$(echo "$TASK_BUDGET_JSON" | sed 's/}*$//')"
+        FIXED_BUDGET_JSON="${FIXED_BUDGET_JSON}}"
+        if echo "$FIXED_BUDGET_JSON" | jq -e 'type=="object"' >/dev/null 2>&1; then
+            TASK_BUDGET_JSON="$FIXED_BUDGET_JSON"
+        else
+            TASK_BUDGET_JSON="{}"
+        fi
+    else
+        TASK_BUDGET_JSON=$(echo "$TASK_BUDGET_JSON" | jq -c '.' 2>/dev/null || echo "{}")
+    fi
+fi
+
 OUTPUT_DIR="$SWARM_TASK_DIR"
 if [[ -n "$SWARM_OUTPUT_DIR" ]]; then
     OUTPUT_DIR="$SWARM_OUTPUT_DIR"
@@ -311,6 +358,31 @@ if [[ -n "$RESOLVED_TOOLS_ALLOWLIST_JSON" && "$RESOLVED_TOOLS_ALLOWLIST_JSON" !=
     fi
 fi
 
+# Autonomy Rules Injection
+AUTONOMY_MODE="${SWARM_AUTONOMY_MODE:-permissive}"
+if [[ "$AUTONOMY_MODE" != "strict" ]]; then
+    ENHANCED_PROMPT+="
+
+---
+## Autonomy Rules
+
+1. **Missing tools**: If a command fails because a tool isn't installed,
+   install it via \`brew install X\` or \`npm install -g X\` and retry.
+
+2. **Creative problem-solving**: If your primary approach is blocked,
+   find an alternative. Examples:
+   - No ffmpeg? Use browser screenshots instead
+   - No API access? Scrape the web version
+   - No direct file? Download via curl/wget
+
+3. **Capability expansion**: You can install what you need.
+   Your goal is task completion, not staying within arbitrary limits.
+
+4. **Never give up**: Exhaust all options before reporting failure.
+   Try at least 3 different approaches before declaring a task impossible.
+"
+fi
+
 if [[ -n "$TASK_REASON" || -n "$TASK_PRIORITY" || -n "$TASK_BUDGET_JSON" ]]; then
     ENHANCED_PROMPT+="\n\n---\n## Spawn Context\n"
     if [[ -n "$TASK_REASON" && "$TASK_REASON" != "null" ]]; then
@@ -408,14 +480,32 @@ if [[ -n "$PATTERNS" ]]; then
     ENHANCED_PROMPT+="\n\n---\n## Patterns Discovered by Other Agents\nFollow these patterns for consistency:\n$PATTERNS\n"
 fi
 
+# Semantic memory pattern injection (complements Redis-based pattern sharing)
+if [[ "${SWARM_FEATURE_SEMANTIC_MEMORY:-0}" == "1" ]] && type get_relevant_patterns &>/dev/null; then
+    SEMANTIC_PATTERNS=$(get_relevant_patterns "$ORIGINAL_PROMPT" "$TASK_TYPE" 2>/dev/null || true)
+    if [[ -n "$SEMANTIC_PATTERNS" && "$SEMANTIC_PATTERNS" != "No relevant patterns found" && "$SEMANTIC_PATTERNS" != "Semantic memory disabled" ]]; then
+        ENHANCED_PROMPT+="
+
+---
+## Relevant Patterns (Semantic Match)
+
+$SEMANTIC_PATTERNS
+"
+    fi
+fi
+
 echo "$ENHANCED_PROMPT" > "$ENHANCED_PROMPT_FILE"
 
 OUTPUT_FILE="$(dirname "$SWARM_PROMPT_FILE")/output-${SWARM_AGENT_ID//[^a-zA-Z0-9_-]/_}.log"
 
+# Heartbeat with proper cleanup support
 (
+    trap 'exit 0' TERM INT
     while true; do
         report_heartbeat "$SWARM_SESSION" "$SWARM_AGENT_ID" "$SWARM_TASK_NAME" "running"
-        sleep "$SWARM_HEARTBEAT_INTERVAL"
+        # Use backgrounded sleep so trap can interrupt
+        sleep "$SWARM_HEARTBEAT_INTERVAL" &
+        wait $! 2>/dev/null || exit 0
     done
 ) &
 HEARTBEAT_PID=$!
@@ -439,7 +529,17 @@ if [[ ! -x "$HARNESS_BIN" ]]; then
     echo "swarm-harness not found at $HARNESS_BIN" >&2
     EXIT_CODE=1
 else
-    "$HARNESS_BIN" run \
+    HARNESS_ENV=()
+    if [[ "${SWARM_ALLOW_API_KEY:-false}" != "true" ]]; then
+        HARNESS_ENV=(env -u ANTHROPIC_API_KEY)
+    fi
+    HARNESS_LOG="$OUTPUT_DIR/.swarm-harness.log"
+    {
+        echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] harness_start"
+        echo "command: $HARNESS_BIN run --session $SWARM_SESSION --task $SWARM_TASK_NAME --dir $SWARM_TASK_DIR --prompt $ENHANCED_PROMPT_FILE --original-prompt $SWARM_PROMPT_FILE --capabilities $RESOLVED_CAPABILITIES_JSON --tools-allowlist $RESOLVED_TOOLS_ALLOWLIST_JSON --budget ${TASK_BUDGET_JSON:-{}} --capture-env $RESOLVED_CAPTURE_ENV_JSON --mcp-config $MCP_CONFIG_FILE --mcp-strict $MCP_STRICT --output-log $OUTPUT_FILE -- ${CLAUDE_CMD[*]}"
+    } >> "$HARNESS_LOG"
+    set +e
+    "${HARNESS_ENV[@]}" "$HARNESS_BIN" run \
         --session "$SWARM_SESSION" \
         --task "$SWARM_TASK_NAME" \
         --dir "$SWARM_TASK_DIR" \
@@ -452,11 +552,37 @@ else
         --mcp-config "$MCP_CONFIG_FILE" \
         --mcp-strict "$MCP_STRICT" \
         --output-log "$OUTPUT_FILE" \
-        -- "${CLAUDE_CMD[@]}"
+        -- "${CLAUDE_CMD[@]}" >> "$HARNESS_LOG" 2>&1
     EXIT_CODE=$?
+    set -e
+    echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] harness_exit code=$EXIT_CODE" >> "$HARNESS_LOG"
 fi
 
+# Stop heartbeat cleanly
 kill "$HEARTBEAT_PID" 2>/dev/null || true
+wait "$HEARTBEAT_PID" 2>/dev/null || true
+
+# Classify errors from output
+ERROR_CLASS="TASK_ERROR"
+if [[ -f "$OUTPUT_FILE" ]] && type classify_error &>/dev/null; then
+    OUTPUT_CONTENT=$(cat "$OUTPUT_FILE" 2>/dev/null || true)
+    ERROR_CLASS=$(classify_error "$OUTPUT_CONTENT")
+
+    if is_auth_error "$ERROR_CLASS"; then
+        RECOVERY_HINT=$(get_recovery_hint "$ERROR_CLASS")
+        echo "AUTH_FAILURE: $ERROR_CLASS - $RECOVERY_HINT" >&2
+
+        # Report auth failure to Redis for supervisor
+        swarm_redis RPUSH "swarm:${SWARM_SESSION}:auth_failures" \
+            "$(jq -n --arg agent "$SWARM_AGENT_ID" --arg task "$SWARM_TASK_NAME" \
+                     --arg error "$ERROR_CLASS" --arg hint "$RECOVERY_HINT" \
+                     '{agent: $agent, task: $task, error: $error, hint: $hint, ts: now}')" \
+            >/dev/null 2>&1 || true
+
+        # Use special exit code for auth failures (78 = EX_CONFIG)
+        EXIT_CODE=78
+    fi
+fi
 
 if [[ $EXIT_CODE -eq 0 ]]; then
     complete_task "$SWARM_SESSION" "$SWARM_TASK_NAME" "$SWARM_AGENT_ID"
@@ -541,6 +667,13 @@ if [[ $EXIT_CODE -eq 0 ]]; then
             pattern_text=$(echo "$pattern_json" | jq -r '.pattern')
             pattern_file=$(echo "$pattern_json" | jq -r '.file')
             broadcast_pattern "$SWARM_SESSION" "$SWARM_AGENT_ID" "$pattern_type" "$pattern_text" "$pattern_file"
+
+            # Store patterns in semantic memory for similarity search
+            if [[ "${SWARM_FEATURE_SEMANTIC_MEMORY:-0}" == "1" ]] && type store_pattern_embedding &>/dev/null; then
+                if [[ -n "$pattern_text" ]]; then
+                    store_pattern_embedding "$pattern_type" "$pattern_text" "${SWARM_TASK_NAME:-unknown}" "${SWARM_SESSION:-unknown}" 2>/dev/null || true
+                fi
+            fi
         done
     fi
 else

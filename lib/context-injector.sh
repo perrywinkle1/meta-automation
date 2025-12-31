@@ -16,6 +16,13 @@ build_prompt() {
     local task_type="$3"
     local depends_on="$4"
 
+    # Autonomy mode context
+    if [[ "${SWARM_AUTONOMY_MODE:-permissive}" == "permissive" ]]; then
+        echo "# Autonomy Mode: PERMISSIVE"
+        echo "You have full capability to install tools, modify files, and expand your capabilities."
+        echo ""
+    fi
+
     local context
     context=$(load_context "$task_name" "$task_type" "$depends_on")
 

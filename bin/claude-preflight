@@ -1,0 +1,72 @@
+#!/bin/bash
+#
+# claude-preflight - Validate Claude API credentials before swarm operations
+#
+# Usage: claude-preflight [--timeout <seconds>] [--quiet|-q]
+#
+# Exit codes:
+#   0 = auth valid
+#   1 = auth expired/invalid
+#   2 = network error
+#   3 = unknown error
+#
+
+set -e
+
+TIMEOUT_SEC=10
+QUIET=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --timeout)
+            TIMEOUT_SEC="$2"
+            shift 2
+            ;;
+        --quiet|-q)
+            QUIET=1
+            shift
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+# Find timeout command (GNU timeout on Linux, gtimeout on macOS via coreutils)
+TIMEOUT_CMD=""
+if command -v timeout &>/dev/null; then
+    TIMEOUT_CMD="timeout"
+elif command -v gtimeout &>/dev/null; then
+    TIMEOUT_CMD="gtimeout"
+fi
+
+# Attempt minimal Claude API call
+if [[ -n "$TIMEOUT_CMD" ]]; then
+    RESULT=$("$TIMEOUT_CMD" "$TIMEOUT_SEC" claude --print "echo ok" 2>&1) || true
+else
+    # No timeout command available, run without timeout
+    RESULT=$(claude --print "echo ok" 2>&1) || true
+fi
+
+if echo "$RESULT" | grep -q "OAuth token has expired"; then
+    [[ $QUIET -eq 0 ]] && echo "AUTH_EXPIRED: OAuth token has expired. Run: claude /login"
+    exit 1
+fi
+
+if echo "$RESULT" | grep -qi "authentication_error\|invalid.*api.*key\|invalid.*key"; then
+    [[ $QUIET -eq 0 ]] && echo "AUTH_INVALID: Authentication error. Run: claude /login"
+    exit 1
+fi
+
+if echo "$RESULT" | grep -qE "(ECONNREFUSED|ETIMEDOUT|getaddrinfo|network)"; then
+    [[ $QUIET -eq 0 ]] && echo "NETWORK_ERROR: Cannot reach Claude API"
+    exit 2
+fi
+
+if echo "$RESULT" | grep -q "ok"; then
+    [[ $QUIET -eq 0 ]] && echo "AUTH_VALID"
+    exit 0
+fi
+
+[[ $QUIET -eq 0 ]] && echo "AUTH_UNKNOWN: $RESULT"
+exit 3
