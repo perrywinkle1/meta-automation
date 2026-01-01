@@ -56,23 +56,22 @@ parse_duration() {
 kill_existing_jarvis() {
     log "Killing existing Jarvis instances..."
 
-    # Kill tmux sessions
-    tmux kill-server 2>/dev/null || true
-
-    # Kill Claude processes (except our parent)
-    local my_ppid=$$
-    pgrep -f "claude" | while read pid; do
-        # Don't kill ourselves or our parent
-        if [[ "$pid" != "$$" && "$pid" != "$PPID" ]]; then
-            kill "$pid" 2>/dev/null || true
-        fi
+    # Kill tmux sessions started by jarvis (NOT the user's tmux)
+    # Only kill jarvis-specific tmux sessions if they exist
+    tmux list-sessions 2>/dev/null | grep -E "^jarvis-" | cut -d: -f1 | while read session; do
+        tmux kill-session -t "$session" 2>/dev/null || true
     done
+
+    # IMPORTANT: Do NOT kill claude processes!
+    # This was killing the user's Claude Code windows.
+    # Instead, only kill jarvis-specific background processes.
 
     # Kill jarvis processes
     pkill -f "jarvis-daemon" 2>/dev/null || true
     pkill -f "swarm-coordinator" 2>/dev/null || true
+    pkill -f "jarvis-overnight" 2>/dev/null || true
 
-    sleep 2
+    sleep 1
     log "Cleanup complete"
 }
 
@@ -258,9 +257,9 @@ run_with_recovery() {
 
     # Generate context injection for the session
     local session_context=""
-    if [[ -f "$META_HOME/lib/extract-meta-patterns.py" ]]; then
+    if [[ -f "$META_HOME/experimental/learning/extract-meta-patterns.py" ]]; then
         log "Generating learning context injection..."
-        session_context=$(python3 "$META_HOME/lib/extract-meta-patterns.py" inject "overnight self-improvement run" 2>/dev/null || echo "")
+        session_context=$(python3 "$META_HOME/experimental/learning/extract-meta-patterns.py" inject "overnight self-improvement run" 2>/dev/null || echo "")
         if [[ -n "$session_context" ]]; then
             log "Context injection generated successfully"
         fi
@@ -320,7 +319,7 @@ Otherwise, keep improving yourself."
             local sandbox_args=("--prompt" "$iter_prompt" "--working-dir" "$working_dir" "--timeout" "3600")
             [[ -n "$JARVIS_MODEL" ]] && sandbox_args+=("--model" "$JARVIS_MODEL")
 
-            if $timeout_cmd python3 "$META_HOME/lib/sandcastle-runner.py" "${sandbox_args[@]}" 2>&1 | tee -a "$SESSION_LOG"; then
+            if $timeout_cmd python3 "$META_HOME/lib/sandbox/runner.py" "${sandbox_args[@]}" 2>&1 | tee -a "$SESSION_LOG"; then
                 log "Jarvis iteration complete (sandboxed)"
             else
                 jarvis_exit_code=$?
@@ -547,8 +546,8 @@ main() {
 
         # Aggregate learnings from the session
         log "Aggregating session learnings..."
-        if [[ -f "$META_HOME/lib/extract-meta-patterns.py" ]]; then
-            python3 "$META_HOME/lib/extract-meta-patterns.py" scan >> "$SESSION_LOG" 2>&1 || true
+        if [[ -f "$META_HOME/experimental/learning/extract-meta-patterns.py" ]]; then
+            python3 "$META_HOME/experimental/learning/extract-meta-patterns.py" scan >> "$SESSION_LOG" 2>&1 || true
         fi
 
         # Generate summary if Jarvis didn't
