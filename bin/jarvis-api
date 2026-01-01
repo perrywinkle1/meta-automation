@@ -1,0 +1,153 @@
+#!/bin/bash
+# jarvis-api - Manage the durable swarm API server
+#
+# Usage:
+#   jarvis-api start    - Start the API server
+#   jarvis-api stop     - Stop the API server
+#   jarvis-api status   - Check API status
+#   jarvis-api logs     - Tail the API logs
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+META_HOME="${META_AUTOMATION_HOME:-$(dirname "$SCRIPT_DIR")}"
+DBOS_DIR="$META_HOME/dbos"
+PID_FILE="/tmp/jarvis-swarm-api.pid"
+LOG_FILE="/tmp/jarvis-swarm-api.log"
+API_URL="${JARVIS_API_URL:-http://localhost:8001}"
+
+check_running() {
+    if [[ -f "$PID_FILE" ]]; then
+        local pid
+        pid=$(cat "$PID_FILE")
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "$pid"
+            return 0
+        fi
+        rm -f "$PID_FILE"
+    fi
+    return 1
+}
+
+cmd_start() {
+    echo "Starting Jarvis Durable Swarm API..."
+
+    if pid=$(check_running); then
+        echo "Already running (PID: $pid)"
+        exit 0
+    fi
+
+    # Check Postgres
+    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -q 'jarvis-postgres'; then
+        echo "Starting Postgres container..."
+        if docker ps -a --format '{{.Names}}' | grep -q 'jarvis-postgres'; then
+            docker start jarvis-postgres >/dev/null
+        else
+            docker run -d \
+                --name jarvis-postgres \
+                -e POSTGRES_DB=jarvis_dbos \
+                -e POSTGRES_USER=postgres \
+                -e POSTGRES_PASSWORD=postgres \
+                -p 5432:5432 \
+                postgres:16-alpine >/dev/null
+            echo "Waiting for Postgres to initialize..."
+            sleep 3
+        fi
+    fi
+
+    # Set database URL
+    export DBOS_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/jarvis_dbos"
+
+    # Start API
+    cd "$DBOS_DIR"
+    nohup python3 main.py > "$LOG_FILE" 2>&1 &
+    echo $! > "$PID_FILE"
+    disown 2>/dev/null || true
+
+    # Wait for startup
+    echo "Waiting for API to start..."
+    for i in {1..10}; do
+        sleep 1
+        if curl -s --max-time 2 "${API_URL}/health" > /dev/null 2>&1; then
+            echo "API started successfully on $API_URL"
+            exit 0
+        fi
+    done
+
+    echo "Warning: API may not have started correctly. Check logs: $LOG_FILE"
+    exit 1
+}
+
+cmd_stop() {
+    echo "Stopping Jarvis Durable Swarm API..."
+
+    if pid=$(check_running); then
+        kill "$pid" 2>/dev/null || true
+        rm -f "$PID_FILE"
+        echo "Stopped (PID: $pid)"
+    else
+        echo "Not running"
+    fi
+}
+
+cmd_status() {
+    echo "Jarvis Durable Swarm API Status"
+    echo "================================"
+
+    if pid=$(check_running); then
+        echo "Status: RUNNING (PID: $pid)"
+        if curl -s --max-time 2 "${API_URL}/health" > /dev/null 2>&1; then
+            echo "Health: OK"
+            curl -s "${API_URL}/health" 2>/dev/null | jq . 2>/dev/null || true
+        else
+            echo "Health: NOT RESPONDING"
+        fi
+    else
+        echo "Status: STOPPED"
+    fi
+
+    echo ""
+    echo "Postgres:"
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q 'jarvis-postgres'; then
+        echo "  Container: RUNNING"
+    else
+        echo "  Container: STOPPED"
+    fi
+}
+
+cmd_logs() {
+    if [[ -f "$LOG_FILE" ]]; then
+        tail -f "$LOG_FILE"
+    else
+        echo "No log file found: $LOG_FILE"
+        exit 1
+    fi
+}
+
+cmd_help() {
+    cat << 'EOF'
+jarvis-api - Manage the Jarvis Durable Swarm API
+
+COMMANDS:
+    start   Start the API server (and Postgres if needed)
+    stop    Stop the API server
+    status  Check if the API is running
+    logs    Tail the API server logs
+    help    Show this help
+
+NOTES:
+    The durable swarm API requires Postgres. This tool will
+    automatically start a Docker container for Postgres if needed.
+
+    Normally, Jarvis auto-starts the API when needed for swarm tasks.
+    This tool is for manual control and debugging.
+EOF
+}
+
+case "${1:-help}" in
+    start)  cmd_start ;;
+    stop)   cmd_stop ;;
+    status) cmd_status ;;
+    logs)   cmd_logs ;;
+    *)      cmd_help ;;
+esac

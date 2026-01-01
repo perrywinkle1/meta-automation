@@ -35,7 +35,7 @@ class DBOSConfig:
         default_factory=lambda: os.environ.get("JARVIS_API_HOST", "0.0.0.0")
     )
     api_port: int = field(
-        default_factory=lambda: int(os.environ.get("JARVIS_API_PORT", "8000"))
+        default_factory=lambda: int(os.environ.get("JARVIS_API_PORT", "8001"))
     )
 
     # Jarvis paths
