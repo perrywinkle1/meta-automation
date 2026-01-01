@@ -312,11 +312,30 @@ Otherwise, keep improving yourself."
             timeout_cmd="timeout 3600"
         fi
 
-        if $timeout_cmd "$META_HOME/bin/jarvis" "$iter_prompt" 2>&1 | tee -a "$SESSION_LOG"; then
-            log "Jarvis iteration complete"
+        local jarvis_exit_code=0
+        if [[ "$USE_SANDBOX" == "true" ]]; then
+            # Run in Sandcastle container
+            log "🏰 Running in Sandcastle sandbox..."
+
+            local sandbox_args=("--prompt" "$iter_prompt" "--working-dir" "$working_dir" "--timeout" "3600")
+            [[ -n "$JARVIS_MODEL" ]] && sandbox_args+=("--model" "$JARVIS_MODEL")
+
+            if $timeout_cmd python3 "$META_HOME/lib/sandcastle-runner.py" "${sandbox_args[@]}" 2>&1 | tee -a "$SESSION_LOG"; then
+                log "Jarvis iteration complete (sandboxed)"
+            else
+                jarvis_exit_code=$?
+            fi
         else
-            local exit_code=$?
-            log "Jarvis exited with code $exit_code"
+            # Run directly on host
+            if $timeout_cmd "$META_HOME/bin/jarvis" "$iter_prompt" 2>&1 | tee -a "$SESSION_LOG"; then
+                log "Jarvis iteration complete"
+            else
+                jarvis_exit_code=$?
+            fi
+        fi
+
+        if [[ $jarvis_exit_code -ne 0 ]]; then
+            log "Jarvis exited with code $jarvis_exit_code"
 
             # Track crashes
             current_hour=$(date +%H)
@@ -383,11 +402,14 @@ EXAMPLES:
     jarvis-overnight 6h
     jarvis-overnight 6h "focus on MCP discovery and installation"
     jarvis-overnight 2h --model sonnet "build a Swift UI app"
+    jarvis-overnight 6h --model sonnet --sandbox "build a Swift UI for Jarvis"
     jarvis-overnight 30m "research Claude Code hooks"
 
 OPTIONS:
     duration        How long to run (e.g., 6h, 30m, 3600)
     --model NAME    Claude model to use (e.g., sonnet, opus, haiku)
+    --sandbox       Run inside Sandcastle container (isolated, safe)
+    --dir PATH      Working directory for the project
     --mission FILE  Use custom mission file instead of generated one
     focus           Optional custom focus area
 
@@ -415,6 +437,7 @@ main() {
     local custom_focus=""
     local mission_file_override=""
     local working_dir="/Users/jakewinkler/meta-automation"
+    local use_sandbox=false
 
     # Parse arguments
     shift || true
@@ -428,6 +451,14 @@ main() {
                 JARVIS_MODEL="$2"
                 shift 2
                 ;;
+            --sandbox)
+                use_sandbox=true
+                shift
+                ;;
+            --dir)
+                working_dir="$2"
+                shift 2
+                ;;
             *)
                 custom_focus="$custom_focus $1"
                 shift
@@ -438,6 +469,7 @@ main() {
 
     # Export model for jarvis-brain.sh
     export JARVIS_MODEL="${JARVIS_MODEL:-$DEFAULT_MODEL}"
+    export USE_SANDBOX="$use_sandbox"
 
     # Parse duration
     local duration_seconds
@@ -457,6 +489,7 @@ main() {
     echo "║  Duration: $duration ($duration_seconds seconds)"
     echo "║  End time: $end_human"
     [[ -n "$JARVIS_MODEL" ]] && echo "║  Model: $JARVIS_MODEL"
+    [[ "$use_sandbox" == "true" ]] && echo "║  🏰 SANDBOX MODE (isolated container)"
     echo "║  Log file: $SESSION_LOG"
     [[ -n "$custom_focus" ]] && echo "║  Focus: $custom_focus"
     echo "╚═══════════════════════════════════════════════════════════════════╝"
@@ -468,6 +501,7 @@ main() {
     log "Duration: $duration ($duration_seconds seconds)"
     log "End time: $end_human"
     [[ -n "$JARVIS_MODEL" ]] && log "Model: $JARVIS_MODEL"
+    [[ "$use_sandbox" == "true" ]] && log "🏰 SANDBOX MODE ENABLED"
     log "Working directory: $working_dir"
     [[ -n "$custom_focus" ]] && log "Custom focus: $custom_focus"
     log "═══════════════════════════════════════════════════════════════════"
