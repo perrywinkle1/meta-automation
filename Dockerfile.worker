@@ -1,0 +1,46 @@
+# Jarvis DBOS Worker Dockerfile
+#
+# Build:
+#   docker build -f Dockerfile.worker -t jarvis-worker .
+#
+# Run:
+#   docker run -p 8080:8080 \
+#     -e DBOS_DATABASE_URL=postgresql://postgres:postgres@host.docker.internal:5432/jarvis_dbos \
+#     jarvis-worker
+
+FROM python:3.11-slim
+
+# Set working directory
+WORKDIR /app
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy requirements first for caching
+COPY dbos/requirements.txt /app/requirements.txt
+
+# Install Python dependencies
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy source code
+COPY dbos/ /app/dbos/
+COPY bin/ /app/bin/
+COPY lib/ /app/lib/
+
+# Set environment
+ENV META_AUTOMATION_HOME=/app
+ENV PYTHONPATH=/app/dbos
+ENV JARVIS_API_PORT=8080
+
+# Expose port
+EXPOSE 8080
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8080/health || exit 1
+
+# Run the worker
+CMD ["python", "dbos/main.py"]

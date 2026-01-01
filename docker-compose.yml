@@ -1,0 +1,131 @@
+# Durable Swarm Infrastructure
+#
+# This docker-compose provides all required services for the durable swarm:
+# - Postgres: DBOS workflow state and checkpoints
+# - Redis: Real-time pattern sharing between agents
+# - ChromaDB: Semantic memory for self-improvement layer
+#
+# Usage:
+#   docker compose up -d              # Start all services
+#   docker compose up postgres redis  # Start only required services
+#   docker compose down               # Stop all services
+#   docker compose logs -f            # Follow logs
+
+services:
+  # PostgreSQL for DBOS durable execution
+  # Stores workflow state, checkpoints, and enables crash recovery
+  postgres:
+    image: postgres:16-alpine
+    container_name: jarvis-postgres
+    environment:
+      POSTGRES_DB: jarvis_dbos
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d jarvis_dbos"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # Redis for real-time pattern sharing
+  # Enables agents to share discoveries during execution via pub/sub
+  redis:
+    image: redis:7-alpine
+    container_name: jarvis-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ChromaDB for semantic memory
+  # Stores episodes, patterns, and procedures for self-improvement
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: jarvis-chromadb
+    ports:
+      - "8000:8000"
+    volumes:
+      - chroma_data:/chroma/chroma
+    environment:
+      - ANONYMIZED_TELEMETRY=false
+      - ALLOW_RESET=true
+      - IS_PERSISTENT=true
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v2/heartbeat"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  # Jarvis DBOS Worker
+  # The main durable execution worker for Jarvis jobs
+  jarvis-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: jarvis-worker
+    ports:
+      - "8080:8080"
+    environment:
+      # Database configuration
+      - DBOS_DATABASE_URL=postgresql://postgres:postgres@postgres:5432/jarvis_dbos
+
+      # Redis configuration
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_URL=redis://redis:6379
+
+      # ChromaDB configuration
+      - CHROMA_HOST=chromadb
+      - CHROMA_PORT=8000
+
+      # Worker configuration
+      - JARVIS_API_PORT=8080
+      - DBOS_WORKER_THREADS=4
+
+      # Feature flags
+      - SWARM_FEATURE_DURABLE=1
+      - SWARM_FEATURE_REALTIME_SHARING=1
+      - SWARM_FEATURE_SELF_IMPROVEMENT=1
+    volumes:
+      # Mount source code for development
+      - .:/app:ro
+      # Mount workspace for job execution
+      - ${JARVIS_WORKSPACE:-./workspace}:/workspace
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      chromadb:
+        condition: service_started
+    restart: unless-stopped
+    profiles:
+      - full
+
+# Named volumes for data persistence
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  chroma_data:
+    driver: local
+
+# Network configuration
+networks:
+  default:
+    name: jarvis-network

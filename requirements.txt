@@ -1,0 +1,7 @@
+# DBOS Durable Execution for Jarvis
+dbos>=0.26.0
+fastapi[standard]>=0.109.0
+slowapi>=0.1.9
+redis>=5.0.0
+psycopg2-binary>=2.9.0
+pydantic>=2.0.0

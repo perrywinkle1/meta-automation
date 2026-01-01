@@ -21,6 +21,7 @@ from models import (
     WorkflowHandle
 )
 from workflows import jarvis_workflow, batch_workflow
+from swarm_api import router as swarm_router
 
 
 # ============================================================================
@@ -109,6 +110,9 @@ app = FastAPI(
     description="Durable execution worker for Jarvis AI agent orchestration",
     version="1.0.0"
 )
+
+# Include swarm management router
+app.include_router(swarm_router)
 
 
 @app.on_event("startup")

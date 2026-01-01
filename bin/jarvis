@@ -1,154 +1,640 @@
 #!/bin/bash
+# jarvis - Unified CLI for Jarvis AI Agent Swarm System
+#
+# Provides three execution modes:
+#   1. Durable swarm (default) - DBOS-based parallel agents with crash recovery
+#   2. Legacy mode - Original tmux-based swarm
+#   3. Single agent - No task decomposition
 
 set -e
 
-usage() {
-    cat <<'USAGE'
-Usage:
-  jarvis "<task>" [--dir <path>] [--budget-tokens <n>] [--budget-minutes <n>] [--budget-tasks <n>] [--non-interactive]
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+META_HOME="${META_AUTOMATION_HOME:-$(dirname "$SCRIPT_DIR")}"
 
-Defaults:
-  --dir: current directory
-  --budget-tokens: 18000
-  --budget-minutes: 20
-  --budget-tasks: 2
-USAGE
+# API configuration
+JARVIS_API_HOST="${JARVIS_API_HOST:-localhost}"
+JARVIS_API_PORT="${JARVIS_API_PORT:-8000}"
+JARVIS_API_URL="http://${JARVIS_API_HOST}:${JARVIS_API_PORT}"
+
+# ============================================================================
+# Help and Usage
+# ============================================================================
+
+show_help() {
+    cat << 'EOF'
+jarvis - AI Agent Swarm System
+
+USAGE:
+    jarvis [OPTIONS] "<task description>"
+    jarvis <subcommand> [args...]
+
+EXECUTION MODES:
+    jarvis "task description"         Run as durable swarm (default)
+    jarvis --legacy "task"            Run using tmux swarm (original mode)
+    jarvis --single "task"            Run single agent, no decomposition
+
+SWARM MANAGEMENT:
+    jarvis status                     List all running swarms
+    jarvis status <swarm_id>          Get detailed swarm status
+    jarvis cancel <swarm_id>          Cancel a running swarm
+    jarvis logs <swarm_id>            Stream swarm logs
+    jarvis logs <swarm_id> -a <id>    Stream single agent logs
+    jarvis agents <swarm_id>          List agents in a swarm
+    jarvis patterns <swarm_id>        Show patterns discovered by swarm
+
+OPTIONS:
+    --legacy          Use tmux-based swarm (original mode)
+    --single          Single agent mode, no task decomposition
+    --max-agents N    Maximum parallel agents (default: 10)
+    --timeout M       Maximum minutes (default: 60)
+    --no-learn        Disable learning/reflection
+    --dir PATH        Working directory (default: current directory)
+    --api URL         API server URL (default: http://localhost:8000)
+    -h, --help        Show this help
+
+LEGACY OPTIONS (for --legacy mode):
+    --budget-tokens N    Max tokens (default: 18000)
+    --budget-minutes N   Max minutes (default: 20)
+    --budget-tasks N     Max tasks (default: 2)
+    --non-interactive    Skip permission prompts
+
+EXAMPLES:
+    # Run a complex task with durable swarm (default)
+    jarvis "Build a REST API with authentication"
+
+    # Use legacy tmux swarm for quick tasks
+    jarvis --legacy "Quick fix for bug in auth.py"
+
+    # Single agent for focused work
+    jarvis --single "Explain this function" --dir ./src
+
+    # Monitor a running swarm
+    jarvis status swarm-abc123
+
+    # Cancel a swarm
+    jarvis cancel swarm-abc123
+
+ENVIRONMENT:
+    JARVIS_API_HOST     API server host (default: localhost)
+    JARVIS_API_PORT     API server port (default: 8000)
+    META_AUTOMATION_HOME   Base directory for jarvis installation
+EOF
 }
 
-TASK=""
-TARGET_DIR=""
-BUDGET_TOKENS=18000
-BUDGET_MINUTES=20
-BUDGET_TASKS=2
-NON_INTERACTIVE=0
+# ============================================================================
+# Utility Functions
+# ============================================================================
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --dir)
-            TARGET_DIR="$2"
-            shift 2
-            ;;
-        --budget-tokens)
-            BUDGET_TOKENS="$2"
-            shift 2
-            ;;
-        --budget-minutes)
-            BUDGET_MINUTES="$2"
-            shift 2
-            ;;
-        --budget-tasks)
-            BUDGET_TASKS="$2"
-            shift 2
-            ;;
-        --non-interactive)
-            NON_INTERACTIVE=1
-            shift
-            ;;
-        --help|-h)
-            usage
-            exit 0
-            ;;
-        *)
-            if [[ -z "$TASK" ]]; then
-                TASK="$1"
-            else
-                TASK="$TASK $1"
-            fi
-            shift
-            ;;
-    esac
-done
+log_info() {
+    echo "[jarvis] $*"
+}
 
-if [[ -z "$TASK" ]]; then
-    usage
-    exit 1
-fi
+log_error() {
+    echo "[jarvis] ERROR: $*" >&2
+}
 
-if [[ -z "$TARGET_DIR" ]]; then
-    TARGET_DIR="$(pwd)"
-fi
-
-JARVIS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-# Pre-flight auth check
-PREFLIGHT_BIN="$JARVIS_DIR/claude-preflight"
-
-if [[ -x "$PREFLIGHT_BIN" ]]; then
-    echo "Validating Claude API credentials..."
-    if ! "$PREFLIGHT_BIN" --timeout 15; then
-        echo "ERROR: Claude API authentication failed." >&2
-        echo "Please run: claude /login" >&2
+check_jq() {
+    if ! command -v jq &> /dev/null; then
+        log_error "jq not found. Install jq to use jarvis."
         exit 1
     fi
-    echo "Credentials valid."
-fi
+}
 
-ORCHESTRATOR_BIN="$JARVIS_DIR/jarvis-orchestrator"
-SWARM_COORDINATOR="$JARVIS_DIR/swarm-coordinator"
+check_curl() {
+    if ! command -v curl &> /dev/null; then
+        log_error "curl not found. Install curl to use jarvis."
+        exit 1
+    fi
+}
 
-if [[ ! -x "$ORCHESTRATOR_BIN" ]]; then
-    echo "jarvis-orchestrator not found at $ORCHESTRATOR_BIN" >&2
-    exit 1
-fi
+check_api() {
+    if ! curl -s --max-time 2 "${JARVIS_API_URL}/health" > /dev/null 2>&1; then
+        log_error "Jarvis API not reachable at ${JARVIS_API_URL}"
+        log_error "Start the API server with: cd $META_HOME/dbos && python -m uvicorn api:app"
+        return 1
+    fi
+    return 0
+}
 
-if [[ ! -x "$SWARM_COORDINATOR" ]]; then
-    echo "swarm-coordinator not found at $SWARM_COORDINATOR" >&2
-    exit 1
-fi
+# ============================================================================
+# Swarm Management Commands
+# ============================================================================
 
-if ! command -v jq &> /dev/null; then
-    echo "jq not found. Install jq to use jarvis." >&2
-    exit 1
-fi
+cmd_status() {
+    check_curl
+    check_jq
 
-mkdir -p "$TARGET_DIR"
+    local swarm_id="$1"
 
-PROMPT=$("$ORCHESTRATOR_BIN" --task "$TASK" --dir "$TARGET_DIR")
+    if [[ -z "$swarm_id" ]]; then
+        # List all swarms
+        if ! check_api; then
+            exit 1
+        fi
+        log_info "Fetching all swarms..."
+        curl -s "${JARVIS_API_URL}/swarm" | jq '.'
+    else
+        # Get specific swarm status
+        if ! check_api; then
+            exit 1
+        fi
+        log_info "Fetching status for swarm: $swarm_id"
+        local response
+        response=$(curl -s -w "\n%{http_code}" "${JARVIS_API_URL}/swarm/${swarm_id}")
+        local http_code
+        http_code=$(echo "$response" | tail -n1)
+        local body
+        body=$(echo "$response" | sed '$d')
 
-TASKS_FILE="/tmp/jarvis-tasks-$(date +%s)-$$.json"
+        if [[ "$http_code" == "404" ]]; then
+            log_error "Swarm '$swarm_id' not found"
+            exit 1
+        fi
+        echo "$body" | jq '.'
+    fi
+}
 
-jq -n \
-    --arg dir "$TARGET_DIR" \
-    --arg prompt "$PROMPT" \
-    --argjson budget "{\"max_tokens\": $BUDGET_TOKENS, \"max_minutes\": $BUDGET_MINUTES, \"max_tasks\": $BUDGET_TASKS}" \
-    '{
-      config: {
-        swarm: {
-          enabled: true,
-          output_dir: $dir,
-          features: {
-            dynamic_spawn: true,
-            data_store: true
-          }
-        }
-      },
-      tasks: [
-        {
-          name: "jarvis-orchestrator",
-          prompt: $prompt,
-          dir: $dir,
-          budget: $budget,
-          capabilities: {
-            browser: false,
-            mcp: false,
-            git: false,
-            write: true,
-            fs_allowlist: [$dir]
+cmd_agents() {
+    check_curl
+    check_jq
+
+    local swarm_id="$1"
+    if [[ -z "$swarm_id" ]]; then
+        log_error "Usage: jarvis agents <swarm_id>"
+        exit 1
+    fi
+
+    if ! check_api; then
+        exit 1
+    fi
+
+    log_info "Fetching agents for swarm: $swarm_id"
+    local response
+    response=$(curl -s -w "\n%{http_code}" "${JARVIS_API_URL}/swarm/${swarm_id}/agents")
+    local http_code
+    http_code=$(echo "$response" | tail -n1)
+    local body
+    body=$(echo "$response" | sed '$d')
+
+    if [[ "$http_code" == "404" ]]; then
+        log_error "Swarm '$swarm_id' not found"
+        exit 1
+    fi
+
+    echo "$body" | jq '.'
+}
+
+cmd_cancel() {
+    check_curl
+    check_jq
+
+    local swarm_id="$1"
+    if [[ -z "$swarm_id" ]]; then
+        log_error "Usage: jarvis cancel <swarm_id>"
+        exit 1
+    fi
+
+    if ! check_api; then
+        exit 1
+    fi
+
+    log_info "Cancelling swarm: $swarm_id"
+    local response
+    response=$(curl -s -w "\n%{http_code}" -X POST "${JARVIS_API_URL}/swarm/${swarm_id}/cancel")
+    local http_code
+    http_code=$(echo "$response" | tail -n1)
+    local body
+    body=$(echo "$response" | sed '$d')
+
+    if [[ "$http_code" == "404" ]]; then
+        log_error "Swarm '$swarm_id' not found"
+        exit 1
+    elif [[ "$http_code" == "400" ]]; then
+        log_error "Cannot cancel swarm: $(echo "$body" | jq -r '.detail')"
+        exit 1
+    fi
+
+    echo "$body" | jq '.'
+}
+
+cmd_logs() {
+    check_curl
+    check_jq
+
+    local swarm_id="$1"
+    local agent_id=""
+    shift || true
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a|--agent)
+                agent_id="$2"
+                shift 2
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -z "$swarm_id" ]]; then
+        log_error "Usage: jarvis logs <swarm_id> [-a <agent_id>]"
+        exit 1
+    fi
+
+    if ! check_api; then
+        exit 1
+    fi
+
+    local url="${JARVIS_API_URL}/swarm/${swarm_id}/logs"
+    if [[ -n "$agent_id" ]]; then
+        url="${url}?agent_id=${agent_id}"
+    fi
+
+    log_info "Fetching logs for swarm: $swarm_id${agent_id:+ (agent: $agent_id)}"
+    curl -s "$url" | jq '.'
+}
+
+cmd_patterns() {
+    check_curl
+    check_jq
+
+    local swarm_id="$1"
+    if [[ -z "$swarm_id" ]]; then
+        log_error "Usage: jarvis patterns <swarm_id>"
+        exit 1
+    fi
+
+    if ! check_api; then
+        exit 1
+    fi
+
+    log_info "Fetching patterns for swarm: $swarm_id"
+    local response
+    response=$(curl -s -w "\n%{http_code}" "${JARVIS_API_URL}/swarm/${swarm_id}/patterns")
+    local http_code
+    http_code=$(echo "$response" | tail -n1)
+    local body
+    body=$(echo "$response" | sed '$d')
+
+    if [[ "$http_code" == "404" ]]; then
+        log_error "Swarm '$swarm_id' not found"
+        exit 1
+    fi
+
+    echo "$body" | jq '.'
+}
+
+# ============================================================================
+# Task Execution - Durable Swarm (Default)
+# ============================================================================
+
+run_durable_swarm() {
+    local task="$1"
+    local working_dir="$2"
+    local max_agents="$3"
+    local timeout_minutes="$4"
+    local enable_learning="$5"
+
+    check_curl
+    check_jq
+
+    if ! check_api; then
+        log_error "Falling back to legacy mode..."
+        run_legacy_swarm "$task" "$working_dir" "$BUDGET_TOKENS" "$timeout_minutes" "$BUDGET_TASKS" "$NON_INTERACTIVE"
+        return $?
+    fi
+
+    log_info "Submitting task to durable swarm..."
+    log_info "Task: $task"
+    log_info "Working directory: $working_dir"
+
+    # Build request JSON
+    local request_json
+    request_json=$(jq -n \
+        --arg cmd "$task" \
+        --arg dir "$working_dir" \
+        --argjson max_agents "$max_agents" \
+        --argjson max_minutes "$timeout_minutes" \
+        --argjson enable_learning "$enable_learning" \
+        '{
+            command: $cmd,
+            working_dir: $dir,
+            max_agents: $max_agents,
+            max_minutes: $max_minutes,
+            enable_learning: $enable_learning
+        }')
+
+    # Submit to API
+    local response
+    response=$(curl -s -w "\n%{http_code}" \
+        -X POST \
+        -H "Content-Type: application/json" \
+        -d "$request_json" \
+        "${JARVIS_API_URL}/swarm")
+
+    local http_code
+    http_code=$(echo "$response" | tail -n1)
+    local body
+    body=$(echo "$response" | sed '$d')
+
+    if [[ "$http_code" != "201" ]]; then
+        log_error "Failed to submit swarm job: $body"
+        exit 1
+    fi
+
+    local swarm_id
+    swarm_id=$(echo "$body" | jq -r '.swarm_id')
+    log_info "Swarm created: $swarm_id"
+    log_info "Monitor with: jarvis status $swarm_id"
+
+    # Poll for completion
+    log_info "Waiting for swarm to complete..."
+    local status="planning"
+    local prev_status=""
+
+    while [[ "$status" == "planning" || "$status" == "running" ]]; do
+        sleep 2
+        local status_response
+        status_response=$(curl -s "${JARVIS_API_URL}/swarm/${swarm_id}")
+        status=$(echo "$status_response" | jq -r '.status')
+
+        if [[ "$status" != "$prev_status" ]]; then
+            local completed
+            completed=$(echo "$status_response" | jq -r '.completed_tasks')
+            local total
+            total=$(echo "$status_response" | jq -r '.total_tasks')
+            log_info "Status: $status (${completed}/${total} tasks completed)"
+            prev_status="$status"
+        fi
+    done
+
+    # Show final status
+    echo ""
+    if [[ "$status" == "completed" ]]; then
+        log_info "Swarm completed successfully!"
+        curl -s "${JARVIS_API_URL}/swarm/${swarm_id}" | jq '.'
+        return 0
+    else
+        log_error "Swarm failed with status: $status"
+        curl -s "${JARVIS_API_URL}/swarm/${swarm_id}" | jq '.'
+        return 1
+    fi
+}
+
+# ============================================================================
+# Task Execution - Legacy Mode (tmux swarm)
+# ============================================================================
+
+run_legacy_swarm() {
+    local task="$1"
+    local target_dir="$2"
+    local budget_tokens="$3"
+    local budget_minutes="$4"
+    local budget_tasks="$5"
+    local non_interactive="$6"
+
+    check_jq
+
+    log_info "Running in legacy tmux swarm mode..."
+
+    # Pre-flight auth check
+    local preflight_bin="$SCRIPT_DIR/claude-preflight"
+    if [[ -x "$preflight_bin" ]]; then
+        log_info "Validating Claude API credentials..."
+        if ! "$preflight_bin" --timeout 15; then
+            log_error "Claude API authentication failed."
+            log_error "Please run: claude /login"
+            exit 1
+        fi
+        log_info "Credentials valid."
+    fi
+
+    local orchestrator_bin="$SCRIPT_DIR/jarvis-orchestrator"
+    local swarm_coordinator="$SCRIPT_DIR/swarm-coordinator"
+
+    if [[ ! -x "$orchestrator_bin" ]]; then
+        log_error "jarvis-orchestrator not found at $orchestrator_bin"
+        exit 1
+    fi
+
+    if [[ ! -x "$swarm_coordinator" ]]; then
+        log_error "swarm-coordinator not found at $swarm_coordinator"
+        exit 1
+    fi
+
+    mkdir -p "$target_dir"
+
+    local prompt
+    prompt=$("$orchestrator_bin" --task "$task" --dir "$target_dir")
+
+    local tasks_file="/tmp/jarvis-tasks-$(date +%s)-$$.json"
+
+    jq -n \
+        --arg dir "$target_dir" \
+        --arg prompt "$prompt" \
+        --argjson budget "{\"max_tokens\": $budget_tokens, \"max_minutes\": $budget_minutes, \"max_tasks\": $budget_tasks}" \
+        '{
+          config: {
+            swarm: {
+              enabled: true,
+              output_dir: $dir,
+              features: {
+                dynamic_spawn: true,
+                data_store: true
+              }
+            }
           },
-          features: {
-            orchestrator: true,
-            data_output_file: ".swarm-data.json",
-            spawn_file: ".swarm-spawn.json",
-            iterate_file: ".swarm-iterate.json",
-            memory_file: ".swarm-memory.json"
-          }
-        }
-      ]
-    }' > "$TASKS_FILE"
+          tasks: [
+            {
+              name: "jarvis-orchestrator",
+              prompt: $prompt,
+              dir: $dir,
+              budget: $budget,
+              capabilities: {
+                browser: false,
+                mcp: false,
+                git: false,
+                write: true,
+                fs_allowlist: [$dir]
+              },
+              features: {
+                orchestrator: true,
+                data_output_file: ".swarm-data.json",
+                spawn_file: ".swarm-spawn.json",
+                iterate_file: ".swarm-iterate.json",
+                memory_file: ".swarm-memory.json"
+              }
+            }
+          ]
+        }' > "$tasks_file"
 
-export SWARM_EVENT_WATCH_DIR="$TARGET_DIR"
-if [[ "$NON_INTERACTIVE" == "1" ]]; then
-    export CLAUDE_FLAGS="--dangerously-skip-permissions"
-fi
+    export SWARM_EVENT_WATCH_DIR="$target_dir"
+    if [[ "$non_interactive" == "1" ]]; then
+        export CLAUDE_FLAGS="--dangerously-skip-permissions"
+    fi
 
-"$SWARM_COORDINATOR" "$TASKS_FILE"
+    "$swarm_coordinator" "$tasks_file"
+}
+
+# ============================================================================
+# Task Execution - Single Agent Mode
+# ============================================================================
+
+run_single_agent() {
+    local task="$1"
+    local working_dir="$2"
+    local timeout_minutes="$3"
+
+    log_info "Running in single agent mode..."
+    log_info "Task: $task"
+    log_info "Working directory: $working_dir"
+
+    cd "$working_dir"
+
+    # Run claude directly without decomposition
+    if command -v claude &> /dev/null; then
+        claude --timeout "${timeout_minutes}m" "$task"
+    else
+        log_error "claude CLI not found. Install Claude Code to use single agent mode."
+        exit 1
+    fi
+}
+
+# ============================================================================
+# Main Entry Point
+# ============================================================================
+
+main() {
+    # Default values
+    local mode="durable"  # durable, legacy, or single
+    local task=""
+    local target_dir=""
+    local max_agents=10
+    local timeout_minutes=60
+    local enable_learning=true
+
+    # Legacy mode defaults
+    local budget_tokens=18000
+    local budget_tasks=2
+    local non_interactive=0
+
+    # Parse arguments
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --help|-h)
+                show_help
+                exit 0
+                ;;
+            --legacy)
+                mode="legacy"
+                shift
+                ;;
+            --single)
+                mode="single"
+                shift
+                ;;
+            --max-agents)
+                max_agents="$2"
+                shift 2
+                ;;
+            --timeout)
+                timeout_minutes="$2"
+                shift 2
+                ;;
+            --no-learn)
+                enable_learning=false
+                shift
+                ;;
+            --dir)
+                target_dir="$2"
+                shift 2
+                ;;
+            --api)
+                JARVIS_API_URL="$2"
+                shift 2
+                ;;
+            # Legacy mode options
+            --budget-tokens)
+                budget_tokens="$2"
+                shift 2
+                ;;
+            --budget-minutes)
+                timeout_minutes="$2"
+                shift 2
+                ;;
+            --budget-tasks)
+                budget_tasks="$2"
+                shift 2
+                ;;
+            --non-interactive)
+                non_interactive=1
+                shift
+                ;;
+            # Subcommands
+            status)
+                shift
+                cmd_status "$@"
+                exit $?
+                ;;
+            agents)
+                shift
+                cmd_agents "$@"
+                exit $?
+                ;;
+            cancel)
+                shift
+                cmd_cancel "$@"
+                exit $?
+                ;;
+            logs)
+                shift
+                cmd_logs "$@"
+                exit $?
+                ;;
+            patterns)
+                shift
+                cmd_patterns "$@"
+                exit $?
+                ;;
+            *)
+                # Assume it's the task
+                if [[ -z "$task" ]]; then
+                    task="$1"
+                else
+                    task="$task $1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    # Validate task is provided
+    if [[ -z "$task" ]]; then
+        show_help
+        exit 1
+    fi
+
+    # Set default working directory
+    if [[ -z "$target_dir" ]]; then
+        target_dir="$(pwd)"
+    fi
+
+    # Expand ~ in paths
+    target_dir="${target_dir/#\~/$HOME}"
+
+    # Run the appropriate mode
+    case "$mode" in
+        durable)
+            run_durable_swarm "$task" "$target_dir" "$max_agents" "$timeout_minutes" "$enable_learning"
+            ;;
+        legacy)
+            run_legacy_swarm "$task" "$target_dir" "$budget_tokens" "$timeout_minutes" "$budget_tasks" "$non_interactive"
+            ;;
+        single)
+            run_single_agent "$task" "$target_dir" "$timeout_minutes"
+            ;;
+    esac
+}
+
+main "$@"

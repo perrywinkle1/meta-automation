@@ -109,7 +109,7 @@ while true; do
         fi
     fi
 
-    if [[ "$SWARM_DYNAMIC_SPAWN" == "1" ]]; then
+    if [[ "$SWARM_DYNAMIC_SPAWN" == "1" || "$SWARM_DYNAMIC_SPAWN" == "true" ]]; then
         SPAWN_PAYLOAD=$(swarm_redis --raw LPOP "swarm:${SESSION}:spawn" || true)
         if [[ -n "$SPAWN_PAYLOAD" ]]; then
             # Run through planning layer if enabled
@@ -157,7 +157,7 @@ while true; do
 
     PENDING=$(count_pending_tasks "$SESSION")
     if [[ $PENDING -eq 0 ]]; then
-        if [[ "$SWARM_DYNAMIC_SPAWN" == "1" ]]; then
+        if [[ "$SWARM_DYNAMIC_SPAWN" == "1" || "$SWARM_DYNAMIC_SPAWN" == "true" ]]; then
             SPAWN_QUEUE=$(swarm_redis LLEN "swarm:${SESSION}:spawn" 2>/dev/null || echo 0)
             if [[ "$SPAWN_QUEUE" -gt 0 ]]; then
                 IDLE_CYCLES=0

@@ -430,6 +430,7 @@ echo ""
 
 # Swarm wrapper mode
 if [[ "$SWARM_ENABLED" == "1" && -x "$SWARM_WRAPPER_PATH" ]]; then
+    SWARM_SESSION="$SWARM_SESSION" \
     SWARM_PROMPT_FILE="$PROMPT_FILE" \
     SWARM_TASK_NAME="$TASK_NAME" \
     SWARM_TASK_DIR="$WORK_DIR" \
