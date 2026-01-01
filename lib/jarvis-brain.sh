@@ -165,11 +165,18 @@ execute_single() {
     echo "🤖 Executing with single agent..."
     cd "$working_dir" || exit 1
 
+    # Build model flag if specified
+    local model_flag=""
+    if [[ -n "${JARVIS_MODEL:-}" ]]; then
+        model_flag="--model $JARVIS_MODEL"
+        echo "   Using model: $JARVIS_MODEL"
+    fi
+
     if [[ "$iterate" == "true" ]]; then
         execute_with_iteration "$task" "$working_dir" "$timeout"
     else
         # Single execution
-        claude --dangerously-skip-permissions "$task"
+        claude $model_flag --dangerously-skip-permissions "$task"
     fi
 }
 
@@ -177,6 +184,12 @@ execute_with_iteration() {
     local task="$1"
     local working_dir="$2"
     local timeout="$3"
+
+    # Build model flag if specified
+    local model_flag=""
+    if [[ -n "${JARVIS_MODEL:-}" ]]; then
+        model_flag="--model $JARVIS_MODEL"
+    fi
 
     local max_iterations=10
     local iteration=1
@@ -201,7 +214,7 @@ execute_with_iteration() {
         rm -f .jarvis-satisfied .jarvis-continue .jarvis-blocked
 
         # Run claude
-        if ! claude --dangerously-skip-permissions "$iter_task"; then
+        if ! claude $model_flag --dangerously-skip-permissions "$iter_task"; then
             echo "⚠️ Claude exited with error"
         fi
 
