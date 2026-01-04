@@ -1,5 +1,5 @@
 #!/bin/bash
-# jarvis-overnight - Extended autonomous self-improvement run
+# jarvis-overnight - Extended autonomous run with crash recovery
 #
 # Runs Jarvis for a specified duration with:
 # - Time-based looping (not iteration-limited)
@@ -17,6 +17,9 @@ MISSION_DIR="$JARVIS_HOME/missions"
 
 mkdir -p "$LOG_DIR" "$MISSION_DIR"
 
+# Source anti-laziness validation (opt-in via environment variables)
+source "$META_HOME/lib/anti-laziness-prompt.sh" 2>/dev/null || true
+
 # ============================================================================
 # Configuration
 # ============================================================================
@@ -26,6 +29,8 @@ DEFAULT_MODEL=""           # Empty = use claude CLI default
 CRASH_COOLDOWN=30          # Seconds to wait after crash before restart
 MAX_CRASHES_PER_HOUR=5     # Kill run if too many crashes
 CHECKPOINT_INTERVAL=1800   # Save checkpoint every 30 minutes
+MIN_ITERATION_INTERVAL=60  # Minimum seconds between iterations (prevents runaway spawning)
+LOCK_FILE="/tmp/jarvis-overnight.lock"
 
 # ============================================================================
 # Helpers
@@ -33,6 +38,59 @@ CHECKPOINT_INTERVAL=1800   # Save checkpoint every 30 minutes
 
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$SESSION_LOG"
+}
+
+# Validate overnight completion signal content (opt-in via JARVIS_SIGNAL_VALIDATION_ENABLED)
+validate_overnight_completion() {
+    local done_file="$1"
+
+    # Check file exists and has content
+    if [[ ! -s "$done_file" ]]; then
+        return 1
+    fi
+
+    local content
+    content=$(cat "$done_file")
+
+    # Must have summary of accomplishments
+    if ! echo "$content" | grep -qiE "(completed|finished|implemented|fixed|added|created|modified|updated)"; then
+        return 1
+    fi
+
+    # Must list specific artifacts (file extensions)
+    if ! echo "$content" | grep -qE "\.(rs|py|ts|js|sh|go|md|json|yaml|toml)"; then
+        return 1
+    fi
+
+    # Must have reasonable length (at least 50 chars of actual content)
+    local content_length
+    content_length=$(echo "$content" | wc -c | tr -d ' ')
+    if [[ $content_length -lt 50 ]]; then
+        return 1
+    fi
+
+    return 0
+}
+
+acquire_lock() {
+    if [[ -f "$LOCK_FILE" ]]; then
+        local existing_pid
+        existing_pid=$(cat "$LOCK_FILE" 2>/dev/null)
+        if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
+            echo "ERROR: Another jarvis-overnight instance is running (PID: $existing_pid)"
+            echo "Use 'pkill -f jarvis-overnight' to kill it, or wait for it to finish."
+            exit 1
+        else
+            # Stale lock file, remove it
+            rm -f "$LOCK_FILE"
+        fi
+    fi
+    echo "$$" > "$LOCK_FILE"
+    trap release_lock EXIT INT TERM
+}
+
+release_lock() {
+    rm -f "$LOCK_FILE"
 }
 
 parse_duration() {
@@ -354,19 +412,74 @@ Otherwise, keep improving yourself."
             sleep $CRASH_COOLDOWN
         fi
 
-        # Check for completion signals - but don't stop! Continuous improvement never ends.
+        # Check for completion signals
         if [[ -f ".jarvis-overnight-done" ]]; then
-            log "Jarvis thinks it's done. Logging and continuing anyway..."
-            cat .jarvis-overnight-done | tee -a "$SESSION_LOG"
-            # Archive this completion signal
-            mv .jarvis-overnight-done "$JARVIS_HOME/completions/completion-$(date +%Y%m%d-%H%M%S).md" 2>/dev/null || rm -f .jarvis-overnight-done
-            log "Cleared completion signal. True AGI never stops improving."
+            # Validate completion file content (opt-in via JARVIS_SIGNAL_VALIDATION_ENABLED)
+            if [[ "${JARVIS_SIGNAL_VALIDATION_ENABLED:-0}" == "1" ]]; then
+                if ! validate_overnight_completion ".jarvis-overnight-done"; then
+                    log "Completion file lacks evidence, continuing overnight run..."
+                    rm -f .jarvis-overnight-done
+                else
+                    log "Jarvis signaled verified completion."
+                    cat .jarvis-overnight-done | tee -a "$SESSION_LOG"
+                    mkdir -p "$JARVIS_HOME/completions"
+                    mv .jarvis-overnight-done "$JARVIS_HOME/completions/completion-$(date +%Y%m%d-%H%M%S).md" 2>/dev/null || rm -f .jarvis-overnight-done
+
+                    if [[ "$IGNORE_COMPLETION" != "true" ]]; then
+                        log "Respecting completion signal. Run with --no-stop to override."
+                        return 0
+                    else
+                        log "Ignoring completion signal (--no-stop mode)"
+                    fi
+                fi
+            else
+                # Existing behavior without validation
+                log "Jarvis signaled completion."
+                cat .jarvis-overnight-done | tee -a "$SESSION_LOG"
+                mkdir -p "$JARVIS_HOME/completions"
+                mv .jarvis-overnight-done "$JARVIS_HOME/completions/completion-$(date +%Y%m%d-%H%M%S).md" 2>/dev/null || rm -f .jarvis-overnight-done
+
+                if [[ "$IGNORE_COMPLETION" != "true" ]]; then
+                    log "Respecting completion signal. Run with --no-stop to override."
+                    return 0
+                else
+                    log "Ignoring completion signal (--no-stop mode)"
+                fi
+            fi
         fi
 
-        # Same for satisfaction signals
+        # Check for satisfaction signals
         if [[ -f ".jarvis-satisfied" ]]; then
-            log "Jarvis is satisfied. But we're not. Continuing..."
-            mv .jarvis-satisfied "$JARVIS_HOME/completions/satisfied-$(date +%Y%m%d-%H%M%S).md" 2>/dev/null || rm -f .jarvis-satisfied
+            # Validate satisfaction file content (opt-in via JARVIS_SIGNAL_VALIDATION_ENABLED)
+            if [[ "${JARVIS_SIGNAL_VALIDATION_ENABLED:-0}" == "1" ]]; then
+                if ! validate_satisfaction_signal ".jarvis-satisfied" "overnight run" 2>&1; then
+                    log "Satisfaction file lacks evidence, continuing overnight run..."
+                    rm -f .jarvis-satisfied
+                else
+                    log "Jarvis is verified satisfied."
+                    mkdir -p "$JARVIS_HOME/completions"
+                    mv .jarvis-satisfied "$JARVIS_HOME/completions/satisfied-$(date +%Y%m%d-%H%M%S).md" 2>/dev/null || rm -f .jarvis-satisfied
+
+                    if [[ "$IGNORE_COMPLETION" != "true" ]]; then
+                        log "Respecting satisfaction signal. Run with --no-stop to override."
+                        return 0
+                    else
+                        log "Ignoring satisfaction signal (--no-stop mode)"
+                    fi
+                fi
+            else
+                # Existing behavior without validation
+                log "Jarvis is satisfied."
+                mkdir -p "$JARVIS_HOME/completions"
+                mv .jarvis-satisfied "$JARVIS_HOME/completions/satisfied-$(date +%Y%m%d-%H%M%S).md" 2>/dev/null || rm -f .jarvis-satisfied
+
+                if [[ "$IGNORE_COMPLETION" != "true" ]]; then
+                    log "Respecting satisfaction signal. Run with --no-stop to override."
+                    return 0
+                else
+                    log "Ignoring satisfaction signal (--no-stop mode)"
+                fi
+            fi
         fi
 
         if [[ -f ".jarvis-blocked" ]]; then
@@ -378,8 +491,9 @@ Otherwise, keep improving yourself."
 
         iteration=$((iteration + 1))
 
-        # Brief pause between iterations
-        sleep 5
+        # Rate limit: ensure minimum interval between iterations to prevent runaway spawning
+        log "Waiting ${MIN_ITERATION_INTERVAL}s before next iteration (rate limiting)"
+        sleep "$MIN_ITERATION_INTERVAL"
     done
 
     log "Time limit reached after $iteration iterations"
@@ -392,7 +506,7 @@ Otherwise, keep improving yourself."
 
 show_help() {
     cat << 'EOF'
-jarvis-overnight - Extended autonomous self-improvement run
+jarvis-overnight - Extended autonomous run with crash recovery
 
 USAGE:
     jarvis-overnight [duration] [options] [custom focus]
@@ -410,7 +524,14 @@ OPTIONS:
     --sandbox       Run inside Sandcastle container (isolated, safe)
     --dir PATH      Working directory for the project
     --mission FILE  Use custom mission file instead of generated one
+    --no-stop       Ignore completion signals (old behavior - not recommended)
     focus           Optional custom focus area
+
+SAFEGUARDS:
+    - Lock file prevents concurrent jarvis-overnight instances
+    - Respects .jarvis-satisfied and .jarvis-overnight-done by default
+    - 60 second minimum interval between iterations (rate limiting)
+    - Max 5 crashes per hour before aborting
 
 The overnight run will:
 - Kill existing Jarvis instances
@@ -437,6 +558,7 @@ main() {
     local mission_file_override=""
     local working_dir="/Users/jakewinkler/meta-automation"
     local use_sandbox=false
+    local ignore_completion=false
 
     # Parse arguments
     shift || true
@@ -458,6 +580,10 @@ main() {
                 working_dir="$2"
                 shift 2
                 ;;
+            --no-stop)
+                ignore_completion=true
+                shift
+                ;;
             *)
                 custom_focus="$custom_focus $1"
                 shift
@@ -465,6 +591,9 @@ main() {
         esac
     done
     custom_focus="${custom_focus# }"  # trim leading space
+
+    # Export for run_with_recovery
+    export IGNORE_COMPLETION="$ignore_completion"
 
     # Export model for jarvis-brain.sh
     export JARVIS_MODEL="${JARVIS_MODEL:-$DEFAULT_MODEL}"
@@ -481,22 +610,27 @@ main() {
     SESSION_LOG="$LOG_DIR/overnight-$(date +%Y%m%d-%H%M%S).log"
     ln -sf "$SESSION_LOG" "$LOG_DIR/latest.log"
 
+    # Acquire lock to prevent concurrent runs
+    acquire_lock
+    log "Acquired lock (PID: $$)"
+
     echo ""
     echo "╔═══════════════════════════════════════════════════════════════════╗"
-    echo "║           JARVIS OVERNIGHT SELF-ENHANCEMENT RUN                  ║"
+    echo "║                    JARVIS OVERNIGHT RUN                          ║"
     echo "╠═══════════════════════════════════════════════════════════════════╣"
     echo "║  Duration: $duration ($duration_seconds seconds)"
     echo "║  End time: $end_human"
     [[ -n "$JARVIS_MODEL" ]] && echo "║  Model: $JARVIS_MODEL"
     [[ "$use_sandbox" == "true" ]] && echo "║  🏰 SANDBOX MODE (isolated container)"
     echo "║  Log file: $SESSION_LOG"
-    [[ -n "$custom_focus" ]] && echo "║  Focus: $custom_focus"
+    [[ -n "$custom_focus" ]] && echo "║  Task: $custom_focus"
+    [[ -z "$custom_focus" ]] && echo "║  Task: (general self-improvement)"
     echo "╚═══════════════════════════════════════════════════════════════════╝"
     echo ""
 
     # Initialize log
     log "═══════════════════════════════════════════════════════════════════"
-    log "JARVIS OVERNIGHT SELF-ENHANCEMENT RUN"
+    log "JARVIS OVERNIGHT RUN"
     log "Duration: $duration ($duration_seconds seconds)"
     log "End time: $end_human"
     [[ -n "$JARVIS_MODEL" ]] && log "Model: $JARVIS_MODEL"
@@ -518,7 +652,7 @@ main() {
         log "Using provided mission file: $mission_file_override"
         mission_file="$mission_file_override"
     else
-        log "Generating self-enhancement mission..."
+        log "Generating mission..."
         mission_file=$(generate_mission "$custom_focus")
     fi
     log "Mission file: $mission_file"

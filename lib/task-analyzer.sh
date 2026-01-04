@@ -129,6 +129,37 @@ analyze_task() {
         suggested_timeout=120
     fi
 
+    # === LAZINESS RISK ASSESSMENT ===
+
+    local laziness_risk=0
+
+    # Vague improvement tasks tend to get lazy completions
+    if echo "$task_lower" | grep -qE '(polish|improve|refine|better|cleaner|nicer|enhance|optimize)'; then
+        laziness_risk=$((laziness_risk + 2))
+    fi
+
+    # UI tasks often get mock screenshots or incomplete implementations
+    if echo "$task_lower" | grep -qE '(ui|interface|visual|design|style|css|layout)'; then
+        laziness_risk=$((laziness_risk + 1))
+    fi
+
+    # Tasks with no clear success criteria
+    if ! echo "$task_lower" | grep -qE '(test|verify|ensure|must|should|check|confirm|pass|fail)'; then
+        laziness_risk=$((laziness_risk + 1))
+    fi
+
+    # Tasks asking to "add" or "create" without specifics
+    if echo "$task_lower" | grep -qE '(add a|add some|create a|make a|build a)' && \
+       ! echo "$task_lower" | grep -qE '(that|which|with|using)'; then
+        laziness_risk=$((laziness_risk + 1))
+    fi
+
+    # Determine if evidence should be required
+    local requires_evidence="false"
+    if [[ $laziness_risk -ge 2 ]]; then
+        requires_evidence="true"
+    fi
+
     # === OUTPUT JSON ===
 
     cat << EOF
@@ -140,6 +171,8 @@ analyze_task() {
     "needs_visual": $needs_visual,
     "suggested_agents": $suggested_agents,
     "suggested_timeout": $suggested_timeout,
+    "laziness_risk": $laziness_risk,
+    "requires_evidence": $requires_evidence,
     "analysis": {
         "word_count": $word_count,
         "file_mentions": $file_mentions

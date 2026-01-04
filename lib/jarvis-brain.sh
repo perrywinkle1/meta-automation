@@ -9,6 +9,10 @@ BRAIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Source dependencies
 source "$BRAIN_DIR/task-analyzer.sh" 2>/dev/null || true
 
+# Source anti-laziness modules (opt-in via environment variables)
+source "$BRAIN_DIR/anti-laziness-prompt.sh" 2>/dev/null || true
+source "$BRAIN_DIR/mock-detector.sh" 2>/dev/null || true
+
 # ============================================================================
 # Main Entry Point
 # ============================================================================
@@ -67,6 +71,28 @@ build_enhanced_prompt() {
     local working_dir="$5"
 
     local enhanced="$task"
+
+    # Anti-laziness injection (opt-in via JARVIS_ANTI_LAZINESS_ENABLED)
+    if [[ "${JARVIS_ANTI_LAZINESS_ENABLED:-0}" == "1" ]]; then
+        local anti_laziness_prompt
+        anti_laziness_prompt=$(get_anti_laziness_prompt 2>/dev/null || true)
+        if [[ -n "$anti_laziness_prompt" ]]; then
+            enhanced="${anti_laziness_prompt}
+
+${enhanced}"
+        fi
+    fi
+
+    # Inject relevant past learnings if context_injector is available
+    local learning_context=""
+    if [[ -f "$BRAIN_DIR/context_injector.py" ]]; then
+        learning_context=$(python3 "$BRAIN_DIR/context_injector.py" "$task" --format=system --context-only 2>/dev/null || true)
+        if [[ -n "$learning_context" ]]; then
+            enhanced="$learning_context
+
+$enhanced"
+        fi
+    fi
 
     # Add deep reasoning preamble
     if [[ "$needs_ultrathink" == "true" ]]; then
@@ -218,8 +244,38 @@ execute_with_iteration() {
             echo "⚠️ Claude exited with error"
         fi
 
+        # Mock data detection (opt-in via JARVIS_MOCK_DETECTION_ENABLED)
+        if [[ "${JARVIS_MOCK_DETECTION_ENABLED:-0}" == "1" ]]; then
+            if ! detect_mock_data "$working_dir" > /dev/null 2>&1; then
+                echo "⚠️ Mock data detected. Forcing another iteration..."
+                local mock_findings
+                mock_findings=$(detect_mock_data "$working_dir" 2>&1 || true)
+                echo "$mock_findings"
+                # Append findings to task for next iteration
+                task+="
+
+---
+**Mock data detected in iteration $iteration - FIX THESE:**
+$mock_findings"
+                ((iteration++))
+                sleep 1
+                continue
+            fi
+        fi
+
         # Check completion signals
         if [[ -f ".jarvis-satisfied" ]]; then
+            # Validate signal file content (opt-in via JARVIS_SIGNAL_VALIDATION_ENABLED)
+            if [[ "${JARVIS_SIGNAL_VALIDATION_ENABLED:-0}" == "1" ]]; then
+                if ! validate_satisfaction_signal ".jarvis-satisfied" "$task" 2>&1; then
+                    echo "⚠️ .jarvis-satisfied lacks sufficient evidence. Continuing..."
+                    rm -f .jarvis-satisfied
+                    ((iteration++))
+                    sleep 1
+                    continue
+                fi
+            fi
+
             echo ""
             echo "════════════════════════════════════════════════════════════════"
             echo "  ✅ Jarvis is satisfied after $iteration iterations"
